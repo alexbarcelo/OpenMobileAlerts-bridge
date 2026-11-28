@@ -14,7 +14,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -208,30 +207,48 @@ func TestSendClassification(t *testing.T) {
 	}
 }
 
-func TestVAPIDKeysPersist(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "vapid.json")
-	k1, created, err := LoadOrCreateVAPIDKeys(path)
-	if err != nil || !created {
-		t.Fatalf("first load: created=%v err=%v", created, err)
+func TestVAPIDPrivateKeyRoundTrip(t *testing.T) {
+	k1, err := GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
 	}
-	k2, created, err := LoadOrCreateVAPIDKeys(path)
-	if err != nil || created {
-		t.Fatalf("second load: created=%v err=%v", created, err)
+	priv := k1.PrivateKey()
+	k2, err := ParseVAPIDPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if k1.PublicKey() != k2.PublicKey() {
-		t.Fatal("public key changed after reload")
+	if k1.PublicKey() != k2.PublicKey() || k2.PrivateKey() != priv {
+		t.Fatal("key changed in the round trip")
+	}
+	padded := base64.URLEncoding.EncodeToString(k1.private.D.FillBytes(make([]byte, 32)))
+	if k3, err := ParseVAPIDPrivateKey(" " + padded + "\n"); err != nil || k3.PublicKey() != k1.PublicKey() {
+		t.Fatalf("padded key: %v", err)
 	}
 	raw, _ := base64.RawURLEncoding.DecodeString(k1.PublicKey())
 	if len(raw) != 65 || raw[0] != 4 {
 		t.Fatalf("public key is not an uncompressed point: %d bytes", len(raw))
 	}
-	// The reloaded key must sign verifiable tokens.
+	// The parsed key must sign verifiable tokens.
 	h, err := k2.Authorization("https://push.example.org/x", "mailto:a@b", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c := verifyVAPID(t, h, k1.PublicKey()); c["aud"] != "https://push.example.org" {
 		t.Fatalf("aud = %v", c["aud"])
+	}
+
+	n := elliptic.P256().Params().N.FillBytes(make([]byte, 32))
+	for name, s := range map[string]string{
+		"empty":     "",
+		"not b64":   "!!!!",
+		"short":     base64.RawURLEncoding.EncodeToString(make([]byte, 31)),
+		"long":      base64.RawURLEncoding.EncodeToString(make([]byte, 33)),
+		"zero":      base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+		"order (N)": base64.RawURLEncoding.EncodeToString(n),
+	} {
+		if _, err := ParseVAPIDPrivateKey(s); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 

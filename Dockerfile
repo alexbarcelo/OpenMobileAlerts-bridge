@@ -19,8 +19,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=bind,target=. \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/omabridge ./cmd/omabridge \
-    && mkdir -p /out/state
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/omabridge ./cmd/omabridge
 
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG VERSION=dev
@@ -34,9 +33,9 @@ LABEL org.opencontainers.image.title="omabridge" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 COPY --from=build /out/omabridge /usr/local/bin/omabridge
-COPY --from=build --chown=65532:65532 /out/state /var/lib/omabridge
+# The bridge writes no files, so the container can run with a read-only
+# root file system.
 USER 65532:65532
-VOLUME ["/var/lib/omabridge"]
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/omabridge"]
 CMD ["--config", "/etc/omabridge/omabridge.yml"]

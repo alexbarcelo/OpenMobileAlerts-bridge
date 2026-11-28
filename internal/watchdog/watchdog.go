@@ -4,20 +4,18 @@
 // Each Watchdog alert (one per fingerprint, e.g. one per Prometheus
 // instance or cluster) is tracked on its own; the reported state is the
 // worst of them, so a healthy source cannot hide a silent one.
+//
+// State is kept in memory only: after a restart the state is unknown until
+// the next Watchdog notification arrives.
 package watchdog
 
 import (
 	"cmp"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/alexbarcelo/openmobilealerts-bridge/internal/fsutil"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/payload"
 )
 
@@ -27,58 +25,32 @@ const MaxSources = payload.MaxWatchdogFingerprints
 
 // Source is the last observation of one Watchdog alert.
 type Source struct {
-	FP       string    `json:"fp"`
-	Status   string    `json:"status"`
-	LastSeen time.Time `json:"lastSeen"`
-}
-
-// fileFormat is the persisted form, stored in state_dir/watchdog.json.
-type fileFormat struct {
-	Sources []Source `json:"sources"`
+	FP       string
+	Status   string
+	LastSeen time.Time
 }
 
 // Tracker records the last observation of every Watchdog alert. It is safe
 // for concurrent use.
 type Tracker struct {
-	path        string
 	forgetAfter time.Duration
 
 	mu      sync.Mutex
 	sources map[string]Source
 }
 
-// Open loads the tracker state from path (a missing file means no Watchdog
-// seen yet). Sources not seen for forgetAfter are forgotten; zero keeps
-// them forever.
-func Open(path string, forgetAfter time.Duration) (*Tracker, error) {
-	t := &Tracker{path: path, forgetAfter: forgetAfter, sources: make(map[string]Source)}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return t, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var f fileFormat
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	for _, s := range f.Sources {
-		if s.FP == "" || (s.Status != payload.WatchdogFiring && s.Status != payload.WatchdogResolved) {
-			continue
-		}
-		t.sources[s.FP] = s
-	}
-	t.evictLocked()
-	return t, nil
+// New returns an empty tracker. Sources not seen for forgetAfter are
+// forgotten; zero keeps them forever.
+func New(forgetAfter time.Duration) *Tracker {
+	return &Tracker{forgetAfter: forgetAfter, sources: make(map[string]Source)}
 }
 
-// Observe records the Watchdog items of one webhook call received at now
-// and persists the result. It reports whether the aggregate state (see
-// Snapshot) changed, including the first observation.
-func (t *Tracker) Observe(items []payload.Item, now time.Time) (changed bool, err error) {
+// Observe records the Watchdog items of one webhook call received at now.
+// It reports whether the aggregate state (see Snapshot) changed, including
+// the first observation.
+func (t *Tracker) Observe(items []payload.Item, now time.Time) bool {
 	if len(items) == 0 {
-		return false, nil
+		return false
 	}
 	now = now.UTC()
 
@@ -94,13 +66,7 @@ func (t *Tracker) Observe(items []payload.Item, now time.Time) (changed bool, er
 		t.sources[it.FP] = Source{FP: it.FP, Status: st, LastSeen: now}
 	}
 	t.evictLocked()
-	changed = t.statusLocked() != before
-
-	data, err := json.MarshalIndent(fileFormat{Sources: t.sortedLocked()}, "", "  ")
-	if err != nil {
-		return changed, err
-	}
-	return changed, fsutil.WriteFileAtomic(t.path, append(data, '\n'), 0o600)
+	return t.statusLocked() != before
 }
 
 // Snapshot returns the Watchdog section of a heartbeat ping at now:
@@ -147,8 +113,7 @@ func (t *Tracker) statusLocked() string {
 	return st
 }
 
-// pruneLocked forgets sources not seen for forgetAfter. Only memory is
-// updated; the file catches up on the next Observe.
+// pruneLocked forgets sources not seen for forgetAfter.
 func (t *Tracker) pruneLocked(now time.Time) {
 	if t.forgetAfter <= 0 {
 		return

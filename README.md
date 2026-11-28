@@ -22,10 +22,25 @@ Prometheus ──▶ Alertmanager ──webhook──▶ omabridge ──Web Pus
   server never delays or duplicates notifications to the others.
 - Heartbeat pings from the bridge, carrying the state of the Watchdog alert, let the phone
   detect a broken pipeline and tell which part broke.
+- Stateless: no volume, no database. The only long-lived secret, the VAPID
+  key, comes from the configuration; phones keep their registration alive by
+  renewing it.
 
 The wire format and HTTP API are specified in [docs/protocol.md](docs/protocol.md).
 
 ## Quick start
+
+### Generate the VAPID key
+
+The VAPID key pair identifies the bridge to push services. Generate it once
+and keep the private key in a secret store; it must never change (see
+[Keys and state](#keys-and-state)):
+
+```sh
+docker run --rm ghcr.io/alexbarcelo/openmobilealerts-bridge:latest genkey
+# vapid_private_key: <43 base64url characters>
+# # public key: B<86 base64url characters>
+```
 
 ### Docker
 
@@ -33,13 +48,14 @@ The wire format and HTTP API are specified in [docs/protocol.md](docs/protocol.m
 mkdir -p config
 cp examples/omabridge.yml config/omabridge.yml   # edit api_token and vapid_subject
 
+export OMABRIDGE_VAPID_PRIVATE_KEY="<private key from genkey>"
 export OMABRIDGE_API_TOKEN="$(openssl rand -hex 32)"   # enter this token in the app
 echo "$OMABRIDGE_API_TOKEN"
 
 docker run -d --name omabridge \
   -p 8787:8787 \
   -v "$PWD/config:/etc/omabridge:ro" \
-  -v omabridge-state:/var/lib/omabridge \
+  -e OMABRIDGE_VAPID_PRIVATE_KEY \
   -e OMABRIDGE_API_TOKEN \
   ghcr.io/alexbarcelo/openmobilealerts-bridge:latest
 ```
@@ -48,9 +64,46 @@ Images are published for `linux/amd64` and `linux/arm64`, tagged with the
 release version (`1.2.3`, `1.2`, `1`), `latest` for the newest release, and
 `edge` for the `main` branch. To build your own: `docker build -t omabridge .`
 
-The image runs as a non-root user (UID 65532). If you bind-mount a host
-directory as `/var/lib/omabridge` instead of using a named volume, make it
-writable for that UID.
+The image runs as a non-root user (UID 65532) and writes no files, so it
+works with a read-only root file system.
+
+### Kubernetes
+
+Run a single replica without a volume. Keep the key and tokens in a Secret:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata: { name: omabridge }
+stringData:
+  OMABRIDGE_VAPID_PRIVATE_KEY: "<private key from genkey>"
+  OMABRIDGE_API_TOKEN: "<random token>"
+  OMABRIDGE_WEBHOOK_TOKEN: "<random token>"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: omabridge }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: omabridge } }
+  template:
+    metadata: { labels: { app: omabridge } }
+    spec:
+      containers:
+        - name: omabridge
+          image: ghcr.io/alexbarcelo/openmobilealerts-bridge:latest
+          ports: [{ containerPort: 8787 }]
+          envFrom: [{ secretRef: { name: omabridge } }]
+          volumeMounts: [{ name: config, mountPath: /etc/omabridge, readOnly: true }]
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false }
+          readinessProbe: { httpGet: { path: /healthz, port: 8787 } }
+      volumes:
+        - name: config
+          configMap: { name: omabridge }   # omabridge.yml without secrets
+```
+
+Each replica keeps its own registry of devices, and a device registers with
+only one of them, so do not scale beyond one replica.
 
 ### Binary
 
@@ -58,7 +111,8 @@ Requires Go 1.24 or newer.
 
 ```sh
 go install github.com/alexbarcelo/openmobilealerts-bridge/cmd/omabridge@latest
-omabridge --config /etc/omabridge/omabridge.yml
+omabridge genkey          # once; store the private key
+OMABRIDGE_VAPID_PRIVATE_KEY=... omabridge --config /etc/omabridge/omabridge.yml
 ```
 
 Or from a checkout: `go build -o omabridge ./cmd/omabridge`.
@@ -74,10 +128,14 @@ curl http://localhost:8787/api/v1/vapid     # {"publicKey":"B..."}
 
 In OpenMobileAlerts, add a server profile with the bridge URL and the
 `api_token`. The app fetches the VAPID key, subscribes with your UnifiedPush
-distributor and registers itself with the bridge. Use the app's "send test"
-action to verify delivery.
+distributor and registers itself with the bridge, which answers with a
+heartbeat ping. The app renews its registration periodically. Use the app's
+"send test" action to verify delivery.
 
 ## Command line
+
+`omabridge [flags]` runs the bridge. `omabridge genkey` prints a new VAPID
+key pair (the `vapid_private_key` line and the public key) and exits.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -97,11 +155,12 @@ See [examples/omabridge.yml](examples/omabridge.yml) for an annotated file.
 | Key | Default | Meaning |
 |---|---|---|
 | `listen` | `:8787` | Listen address. |
-| `state_dir` | *(required)* | Writable directory for `vapid.json` (VAPID key pair), `devices.json` (registered devices) and `watchdog.json` (last Watchdog seen). |
+| `vapid_private_key` | *(required)* | The bridge's VAPID private key, as printed by `omabridge genkey`. Env: `OMABRIDGE_VAPID_PRIVATE_KEY`. |
 | `api_token` | *(required)* | Bearer token for the device API. Env: `OMABRIDGE_API_TOKEN`. |
 | `webhook_token` | empty | Bearer token required on `/webhook`. Env: `OMABRIDGE_WEBHOOK_TOKEN`. |
 | `webhook_basic_auth.username`, `.password` | empty | HTTP basic credentials required on `/webhook`, as an alternative to `webhook_token` (set one, not both). Env for the password: `OMABRIDGE_WEBHOOK_PASSWORD`. |
 | `vapid_subject` | *(required)* | Contact URI given to push services: `mailto:address` or `https://host/...`. |
+| `registration_ttl` | `72h` | Lease of devices registered through the API. A device that does not register again within it is dropped. 1h–30d. |
 | `alert_ttl` | `24h` | How long push services keep undelivered alert messages; the bridge also stops retrying a message after it. 1m–1w. |
 | `labels.drop` | `[]` | Labels never forwarded (e.g. `prometheus`, `endpoint`). |
 | `labels.priority` | `[]` | Labels forwarded first, in this order; the others follow alphabetically. At most 8 labels are sent, and an oversized alert loses labels from the end of this order. |
@@ -109,23 +168,30 @@ See [examples/omabridge.yml](examples/omabridge.yml) for an annotated file.
 | `watchdog.labels` | `{alertname: Watchdog}` | Alerts matching all these labels are Watchdog alerts. They are not forwarded; their state goes into the heartbeat pings. |
 | `watchdog.interval` | `15m` | Expected time between Watchdog webhooks: the Watchdog route's `repeat_interval` + `group_interval` (Alertmanager resends on the first `group_interval` tick after `repeat_interval`). 1m–1w. |
 | `watchdog.forget_after` | `24h` | How long a Watchdog source that stopped arriving is still tracked (and keeps the pipeline reported as broken). Must exceed `watchdog.interval`. |
-| `devices` | `[]` | Static devices (`id`, `name`, `endpoint`, `p256dh`, `auth`). They cannot be changed or deleted through the API. |
+| `devices` | `[]` | Static devices (`id`, `name`, `endpoint`, `p256dh`, `auth`). They need no lease and cannot be changed or deleted through the API. |
 
 Environment variables take precedence over the file. Durations use Go syntax
 (`90s`, `5m`, `24h`).
 
-### State
+### Keys and state
 
-- `vapid.json` is created on first start. Keep it: if it is lost, a new key
-  pair is generated and every device has to re-register (the app does this on
-  its next sync).
-- `devices.json` holds devices registered through the API. It is rewritten
-  atomically on every change. Devices whose push endpoint answers `404` or
-  `410` are removed automatically.
-- `watchdog.json` holds the last state and time of every Watchdog source, so
-  a bridge restart does not forget when Alertmanager last delivered them.
-  Delete it (with the bridge stopped) to forget a decommissioned source
-  before `watchdog.forget_after`.
+The bridge writes nothing to disk. Its configuration and environment are
+all it needs:
+
+- **VAPID key.** Push services bind every subscription to the bridge's
+  public key. Changing `vapid_private_key` invalidates all of them: every
+  device has to subscribe again. Keep the key in a secret store and back it
+  up; the bridge never generates one on its own.
+- **Devices** registered through the API are leases held in memory, valid
+  for `registration_ttl` and renewed whenever the device registers again.
+  A device whose push endpoint answers `404` or `410` is dropped. After a
+  restart the bridge knows no dynamic devices; each phone notices the missing
+  heartbeat pings, registers again and gets a ping right away. Alerts sent
+  while a phone was unregistered are not queued for it: firing alerts come
+  back with Alertmanager's `repeat_interval`, and the app reconciles with
+  Alertmanager if its profile has access to it.
+- **Watchdog state** is kept in memory. After a restart it is `unknown`
+  until the next Watchdog notification, at most one `watchdog.interval`.
 
 ## Alertmanager setup
 
@@ -188,7 +254,8 @@ groups:
 
 The bridge sends its own `heartbeat` push to every device every
 `heartbeat.interval`, at start-up, and immediately whenever the Watchdog
-state changes. Each ping carries the Watchdog state (`firing`, `resolved` or
+state changes. A device also gets one right after a new or changed
+registration. Each ping carries the Watchdog state (`firing`, `resolved` or
 `unknown`), how long ago the bridge last received it, and
 `watchdog.interval`. Pending heartbeats replace each other at the push
 server, so a phone coming back online gets the latest one, not a backlog.

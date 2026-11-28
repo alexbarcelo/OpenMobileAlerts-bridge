@@ -29,6 +29,15 @@ const (
 	// DefaultWatchdogForgetAfter is how long a Watchdog source that stopped
 	// arriving keeps affecting the reported state.
 	DefaultWatchdogForgetAfter = 24 * time.Hour
+	// DefaultRegistrationTTL is the lease length of devices registered
+	// through the API.
+	DefaultRegistrationTTL = 72 * time.Hour
+)
+
+// Bounds for registration_ttl.
+const (
+	MinRegistrationTTL = time.Hour
+	MaxRegistrationTTL = 30 * 24 * time.Hour
 )
 
 // Bounds for alert_ttl, heartbeat.interval and watchdog.interval.
@@ -42,16 +51,18 @@ const (
 	EnvAPIToken        = "OMABRIDGE_API_TOKEN"
 	EnvWebhookToken    = "OMABRIDGE_WEBHOOK_TOKEN"
 	EnvWebhookPassword = "OMABRIDGE_WEBHOOK_PASSWORD"
+	EnvVAPIDPrivateKey = "OMABRIDGE_VAPID_PRIVATE_KEY"
 )
 
 // Config is the bridge configuration.
 type Config struct {
 	Listen           string           `yaml:"listen"`
-	StateDir         string           `yaml:"state_dir"`
 	APIToken         string           `yaml:"api_token"`
 	WebhookToken     string           `yaml:"webhook_token"`
 	WebhookBasicAuth BasicAuth        `yaml:"webhook_basic_auth"`
 	VAPIDSubject     string           `yaml:"vapid_subject"`
+	VAPIDPrivateKey  string           `yaml:"vapid_private_key"`
+	RegistrationTTL  time.Duration    `yaml:"registration_ttl"`
 	AlertTTL         time.Duration    `yaml:"alert_ttl"`
 	Labels           Labels           `yaml:"labels"`
 	Heartbeat        Heartbeat        `yaml:"heartbeat"`
@@ -154,6 +165,9 @@ func (c *Config) applyEnv(lookup func(string) (string, bool)) {
 	if v, ok := lookup(EnvWebhookPassword); ok {
 		c.WebhookBasicAuth.Password = v
 	}
+	if v, ok := lookup(EnvVAPIDPrivateKey); ok {
+		c.VAPIDPrivateKey = v
+	}
 }
 
 func (c *Config) applyDefaults() {
@@ -162,6 +176,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.AlertTTL == 0 {
 		c.AlertTTL = DefaultAlertTTL
+	}
+	if c.RegistrationTTL == 0 {
+		c.RegistrationTTL = DefaultRegistrationTTL
 	}
 	if c.Heartbeat.Interval == 0 {
 		c.Heartbeat.Interval = DefaultHeartbeatInterval
@@ -180,9 +197,6 @@ func (c *Config) applyDefaults() {
 // Validate reports every configuration problem found, joined.
 func (c *Config) Validate() error {
 	var errs []error
-	if c.StateDir == "" {
-		errs = append(errs, errors.New("state_dir is required"))
-	}
 	if c.APIToken == "" {
 		errs = append(errs, fmt.Errorf("api_token is required (or set %s)", EnvAPIToken))
 	}
@@ -190,6 +204,12 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("vapid_subject is required (mailto: or https: URI)"))
 	} else if !validSubject(c.VAPIDSubject) {
 		errs = append(errs, errors.New("vapid_subject must be a mailto:address or https://host URI"))
+	}
+	if strings.TrimSpace(c.VAPIDPrivateKey) == "" {
+		errs = append(errs, fmt.Errorf("vapid_private_key is required (or set %s); generate one with 'omabridge genkey'", EnvVAPIDPrivateKey))
+	}
+	if c.RegistrationTTL < MinRegistrationTTL || c.RegistrationTTL > MaxRegistrationTTL {
+		errs = append(errs, fmt.Errorf("registration_ttl must be between 1h and 30d (720h), got %v", c.RegistrationTTL))
 	}
 	if c.WebhookToken != "" && c.WebhookBasicAuth.Enabled() {
 		errs = append(errs, errors.New("set either webhook_token or webhook_basic_auth, not both"))

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -40,10 +39,23 @@ func run() error {
 		logFormat   = flag.String("log-format", "text", "log format: text or json")
 		showVersion = flag.Bool("version", false, "print the version and exit")
 	)
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintf(out, "Usage:\n  omabridge [flags]   run the bridge\n  omabridge genkey    print a new VAPID key pair and exit\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
 		return nil
+	}
+	switch flag.Arg(0) {
+	case "":
+	case "genkey":
+		return genkey()
+	default:
+		flag.Usage()
+		return fmt.Errorf("unknown command %q", flag.Arg(0))
 	}
 
 	log, err := newLogger(*logLevel, *logFormat)
@@ -56,28 +68,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return fmt.Errorf("create state_dir: %w", err)
-	}
-
-	keys, created, err := webpush.LoadOrCreateVAPIDKeys(filepath.Join(cfg.StateDir, "vapid.json"))
+	keys, err := webpush.ParseVAPIDPrivateKey(cfg.VAPIDPrivateKey)
 	if err != nil {
-		return fmt.Errorf("VAPID keys: %w", err)
+		return fmt.Errorf("vapid_private_key: %w", err)
 	}
-	if created {
-		log.Info("generated new VAPID key pair", "publicKey", keys.PublicKey())
-	}
-
-	reg, err := devices.New(filepath.Join(cfg.StateDir, "devices.json"), cfg.Devices, log)
+	reg, err := devices.New(cfg.Devices, cfg.RegistrationTTL, time.Now)
 	if err != nil {
 		return fmt.Errorf("devices: %w", err)
 	}
-	nStatic, nDynamic := reg.Counts()
-
-	wd, err := watchdog.Open(filepath.Join(cfg.StateDir, "watchdog.json"), cfg.Watchdog.ForgetAfter)
-	if err != nil {
-		return fmt.Errorf("watchdog state: %w", err)
-	}
+	wd := watchdog.New(cfg.Watchdog.ForgetAfter)
 	if !cfg.WebhookAuthEnabled() {
 		log.Warn("webhook authentication is disabled: anyone who can reach /webhook can notify every device; set webhook_token or webhook_basic_auth")
 	}
@@ -108,8 +107,9 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
+	nStatic, _ := reg.Counts()
 	log.Info("omabridge listening", "version", version, "addr", ln.Addr().String(),
-		"staticDevices", nStatic, "dynamicDevices", nDynamic)
+		"vapidPublicKey", keys.PublicKey(), "staticDevices", nStatic, "registrationTTL", cfg.RegistrationTTL)
 
 	select {
 	case err := <-errCh:
@@ -122,6 +122,17 @@ func run() error {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete", "err", err)
 	}
+	return nil
+}
+
+// genkey prints a new VAPID key pair: the private key as a config line, the
+// public key as a comment.
+func genkey() error {
+	k, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("vapid_private_key: %s\n# public key: %s\n", k.PrivateKey(), k.PublicKey())
 	return nil
 }
 

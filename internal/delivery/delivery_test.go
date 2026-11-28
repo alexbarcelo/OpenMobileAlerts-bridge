@@ -78,12 +78,12 @@ type fixture struct {
 
 func newFixture(t *testing.T, p *fakePusher, o Options, ids ...string) *fixture {
 	t.Helper()
-	reg, err := devices.New("", nil, nil)
+	reg, err := devices.New(nil, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range ids {
-		if err := reg.Upsert(device(t, id)); err != nil {
+		if _, err := reg.Upsert(device(t, id)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -20,6 +20,8 @@ Prometheus ──▶ Alertmanager ──webhook──▶ omabridge ──Web Pus
   message to every registered device as an encrypted Web Push message.
 - Devices register their push subscription (endpoint and keys) with the bridge
   through the device API. Any UnifiedPush or Web Push compatible endpoint works.
+  A registration is a lease that the device renews by registering again
+  (section 4.3.1); the bridge keeps no state across restarts.
 
 ## 2. Transport
 
@@ -34,8 +36,10 @@ Every message is delivered as a Web Push message (RFC 8030):
 | `Urgency` | `high` if any item in the message has `st` = `firing` and `sev` = `critical`, or if a `heartbeat` reports `hb.wd.st` = `resolved`; otherwise `normal`. |
 | `Topic` | `heartbeat` on `heartbeat` messages, so a push service holding an undelivered heartbeat replaces it with the newer one (RFC 8030 §5.4). Not set on other messages. |
 
-The VAPID public key is published at `GET /api/v1/vapid` (section 4.2) and
-does not change for the lifetime of the bridge's state directory.
+The VAPID public key is published at `GET /api/v1/vapid` (section 4.2). It
+is derived from the bridge's configured `vapid_private_key` and does not
+change unless the operator replaces that key, which invalidates every
+existing push subscription.
 
 ## 3. Push message
 
@@ -104,7 +108,7 @@ A test message:
 |---|---|---|---|
 | `interval` | yes | integer | Seconds between the bridge's heartbeat pings (bridge `heartbeat.interval`). |
 | `wd` | yes | object | State of the Watchdog alerts as seen by the bridge (see below). |
-| `wd.st` | yes | string | `resolved`: at least one Watchdog source was last received resolved (its Prometheus stopped evaluating it). Otherwise `firing`: every source was last received firing. `unknown`: the bridge tracks no Watchdog source (never received one, or all were forgotten). Receivers SHOULD treat any other value as `unknown`. |
+| `wd.st` | yes | string | `resolved`: at least one Watchdog source was last received resolved (its Prometheus stopped evaluating it). Otherwise `firing`: every source was last received firing. `unknown`: the bridge tracks no Watchdog source (none received since the bridge started, or all were forgotten). Receivers SHOULD treat any other value as `unknown`. |
 | `wd.age` | no | integer | Seconds since the bridge last received the stalest source in state `st`, measured by the bridge (so it is immune to clock skew). Omitted when `st` is `unknown`. |
 | `wd.interval` | yes | integer | Seconds expected between Watchdog webhooks (bridge `watchdog.interval`). |
 | `wd.fps` | no | array of strings | Fingerprints of the tracked Watchdog sources (at most 16, most recently received last). Receivers exclude them when reconciling with Alertmanager. |
@@ -148,7 +152,7 @@ Notes:
 | `type` | Meaning | Receiver action |
 |---|---|---|
 | `alert` | Normal alerts from a webhook call. | Apply each item: `firing` shows or updates a notification, `resolved` clears it. |
-| `heartbeat` | The bridge's own ping, sent every `hb.interval` seconds, at bridge start-up, and immediately when the Watchdog state changes. `items` is empty; `hb.wd` reports the Watchdog. | Any heartbeat proves the bridge → push server → device path is alive; expect the next one within `hb.interval` (lost contact after `hb.interval` × grace). Then evaluate `hb.wd`: `resolved` → Prometheus not reporting; `firing` with `age` > `wd.interval` × grace → Alertmanager (or the Alertmanager → bridge webhook) is silent; `unknown` → the bridge has not received a Watchdog yet. |
+| `heartbeat` | The bridge's own ping, sent every `hb.interval` seconds, at bridge start-up, immediately when the Watchdog state changes, and to a single device right after its registration is created or its subscription changes (section 4.3.1). `items` is empty; `hb.wd` reports the Watchdog. | Any heartbeat proves the bridge → push server → device path is alive; expect the next one within `hb.interval` (lost contact after `hb.interval` × grace). Then evaluate `hb.wd`: `resolved` → Prometheus not reporting; `firing` with `age` > `wd.interval` × grace → Alertmanager (or the Alertmanager → bridge webhook) is silent; `unknown` → the bridge has not received a Watchdog since it started (Watchdog state is not kept across restarts). |
 | `test` | Sent on demand through `POST /api/v1/devices/{id}/test`. | Show a "test received" notification. |
 
 ### 3.5 Packing rules
@@ -220,7 +224,7 @@ Push results are classified per device and message:
 | Push service response | Class | Effect |
 |---|---|---|
 | `2xx` | ok | Next message. |
-| `404`, `410` | gone | Dynamic device is deleted (if its endpoint is unchanged); a static device is only logged. Messages queued for it are dropped. |
+| `404`, `410` | gone | The dynamic device's registration ends (if its endpoint is unchanged); a static device is only logged. Messages queued for it are dropped. |
 | network error, `429`, `5xx` | transient | Retried with exponential backoff (5 s doubling to 5 min, at least `Retry-After`), until delivered or the message's TTL has passed. Later messages for that device wait. |
 | any other status, including `3xx` | permanent | Logged; next message. Redirects are not followed. |
 
@@ -267,16 +271,48 @@ Base64url values are accepted with or without padding.
 
 | Status | Meaning |
 |---|---|
-| `200` `{"id": "<id>"}` | Stored. |
+| `200` `{"id": "<id>", "ttl": <seconds>}` | Registered or renewed. `ttl` is the lease length (bridge `registration_ttl`, default 259200 = 72 h), counted from this request. |
 | `400` | Invalid JSON or invalid field. |
 | `401` | Missing or wrong `api_token`. |
 | `409` | `id` belongs to a static device defined in the bridge configuration. |
+
+#### 4.3.1 Registration lifecycle
+
+The bridge holds registrations in memory only. A registration is a lease:
+
+- Every successful `POST /api/v1/devices` starts a new lease of `ttl`
+  seconds for that `id`. When it runs out, the bridge stops delivering to the
+  device and forgets it. Static devices from the bridge configuration have no
+  lease.
+- When the push service answers `404` or `410`, the bridge ends the lease
+  at once (section 4.1).
+- A bridge restart ends every lease. Messages produced while a device is not
+  registered are not kept for it.
+- If the request creates a registration (no live lease for `id`) or changes
+  the subscription (`endpoint`, `p256dh` or `auth`), the bridge sends that
+  device a `heartbeat` right away. A renewal with the same subscription sends
+  nothing; a change of `name` alone counts as a renewal.
+
+Devices MUST therefore:
+
+1. register again before the lease runs out. They SHOULD renew well
+   ahead of it, at least every `ttl` / 2, and also when they start;
+2. register again as soon as an expected heartbeat is overdue (`hb.interval`
+   × grace, see section 3.4). This also covers a bridge restart: the device
+   registers again and the reply heartbeat confirms delivery works. Devices
+   SHOULD keep retrying with backoff while heartbeats stay missing;
+3. register again whenever their push subscription changes.
+
+Receivers that also query Alertmanager SHOULD reconcile with it after
+registering again, to catch up on alerts sent while they were not registered.
+Without that, firing alerts are sent again on Alertmanager's
+`repeat_interval`, but a resolution sent in the gap is lost.
 
 ### 4.4 `DELETE /api/v1/devices/{id}`
 
 | Status | Meaning |
 |---|---|
-| `204` | Device removed, or it did not exist (idempotent). |
+| `204` | Registration ended, or there was none (idempotent). |
 | `401` | Missing or wrong `api_token`. |
 | `409` | The device is static and can only be removed from the configuration. |
 
@@ -303,9 +339,9 @@ Prometheus text exposition format.
 | `omabridge_webhooks_received_total` | counter | `code` | Webhook calls received, by HTTP response code. |
 | `omabridge_pushes_sent_total` | counter | `type` | Pushes accepted by the push service, by message type. |
 | `omabridge_pushes_failed_total` | counter | `type`, `class`, `status` | Failed push attempts by message type, class (`gone`, `transient`, `permanent`) and HTTP status (`error` when no response was received). Every retry counts. |
-| `omabridge_pushes_dropped_total` | counter | `type`, `reason` | Queued messages removed without a final attempt: `expired` (TTL passed while retrying), `overflow` (queue full), `gone` (device gone), `unregistered` (device deleted), `shutdown`. |
+| `omabridge_pushes_dropped_total` | counter | `type`, `reason` | Queued messages removed without a final attempt: `expired` (TTL passed while retrying), `overflow` (queue full), `gone` (device gone), `unregistered` (device deleted or its lease ran out), `shutdown`. |
 | `omabridge_push_queue_length` | gauge | — | Messages waiting for delivery, over all devices. |
-| `omabridge_devices_registered` | gauge | `kind` | Registered devices, `static` or `dynamic`. |
+| `omabridge_devices_registered` | gauge | `kind` | Registered devices, `static` or `dynamic` (live leases only). |
 | `omabridge_messages_per_webhook` | histogram | — | Messages built from one webhook call. |
 | `omabridge_watchdog_last_seen_timestamp_seconds` | gauge | `fp`, `status` | Unix time at which each tracked Watchdog source was last received, with its last status. Alert on it to watch Alertmanager from the bridge side. |
 
@@ -316,3 +352,7 @@ Standard Go runtime and process metrics are exported as well.
 Any change to the push message or API that existing receivers cannot handle
 by ignoring unknown fields requires a new value of `v`. Additive changes
 (new optional fields, new endpoints) keep `v` = 1.
+
+While the project is in beta (before 1.0), the HTTP API and its rules may
+change incompatibly without a new `v`. The push message format is
+versioned by `v` from the start.

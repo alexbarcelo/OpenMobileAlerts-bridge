@@ -2,23 +2,21 @@
 //
 // Devices come from two sources: static devices declared in the config file
 // and dynamic devices registered through the HTTP API. Dynamic devices are
-// persisted atomically to a JSON file so they survive restarts.
+// leases held in memory: a registration is valid for the registry's TTL and
+// must be renewed by registering again. Nothing is persisted, so after a
+// restart dynamic devices are known again once they renew.
 package devices
 
 import (
 	"crypto/ecdh"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
-	"os"
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/alexbarcelo/openmobilealerts-bridge/internal/fsutil"
+	"time"
 )
 
 // Device is one push subscription. The JSON and YAML shapes are identical to
@@ -113,33 +111,42 @@ func DecodeBase64(s string) ([]byte, error) {
 type Entry struct {
 	Device
 	Static bool
+	// Expires is when the lease of a dynamic device runs out; zero for
+	// static devices.
+	Expires time.Time
 }
 
-// Registry holds static and dynamic devices. It is safe for concurrent use.
+// lease is a dynamic device and the end of its registration.
+type lease struct {
+	Device
+	expires time.Time
+}
+
+// Registry holds static devices and leased dynamic devices. It is safe for
+// concurrent use.
 type Registry struct {
+	ttl time.Duration
+	now func() time.Time
+
 	mu      sync.RWMutex
-	path    string
 	static  map[string]Device
-	dynamic map[string]Device
+	dynamic map[string]lease
 }
 
-type fileFormat struct {
-	Devices []Device `json:"devices"`
-}
-
-// New creates a registry with the given static devices and loads dynamic
-// devices from path (a missing file means no dynamic devices). An empty path
-// disables persistence. Stored devices that are invalid or whose id is now
-// used by a static device are skipped with a warning on log (which may be
-// nil); they disappear from the file on the next save.
-func New(path string, static []Device, log *slog.Logger) (*Registry, error) {
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+// New creates a registry with the given static devices. Dynamic devices
+// registered later are leased for ttl. now is the clock (time.Now if nil).
+func New(static []Device, ttl time.Duration, now func() time.Time) (*Registry, error) {
+	if ttl <= 0 {
+		return nil, errors.New("registration TTL must be positive")
+	}
+	if now == nil {
+		now = time.Now
 	}
 	r := &Registry{
-		path:    path,
+		ttl:     ttl,
+		now:     now,
 		static:  make(map[string]Device),
-		dynamic: make(map[string]Device),
+		dynamic: make(map[string]lease),
 	}
 	for _, d := range static {
 		if err := d.Validate(); err != nil {
@@ -150,149 +157,134 @@ func New(path string, static []Device, log *slog.Logger) (*Registry, error) {
 		}
 		r.static[d.ID] = d
 	}
-	if path == "" {
-		return r, nil
-	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return r, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	var f fileFormat
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	for i, d := range f.Devices {
-		if err := d.Validate(); err != nil {
-			log.Warn("ignoring invalid stored device", "file", path, "index", i, "device", d.ID, "err", err)
-			continue
-		}
-		if _, isStatic := r.static[d.ID]; isStatic {
-			log.Warn("ignoring stored device shadowed by a static device", "file", path, "device", d.ID)
-			continue
-		}
-		if _, dup := r.dynamic[d.ID]; dup {
-			log.Warn("ignoring duplicate stored device", "file", path, "device", d.ID)
-			continue
-		}
-		r.dynamic[d.ID] = d
-	}
 	return r, nil
 }
 
-// Upsert inserts or replaces a dynamic device and persists the result.
-func (r *Registry) Upsert(d Device) error {
+// TTL returns the lease length of dynamic devices.
+func (r *Registry) TTL() time.Duration { return r.ttl }
+
+// Upsert registers or renews a dynamic device, leasing it for the TTL from
+// now. changed reports whether the device is new, its previous lease had run
+// out, or its subscription (endpoint, p256dh or auth) differs; a renewal
+// that only changes the name is not a change.
+func (r *Registry) Upsert(d Device) (changed bool, err error) {
 	if err := d.Validate(); err != nil {
-		return err
+		return false, err
 	}
+	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.static[d.ID]; ok {
-		return ErrStatic
+		return false, ErrStatic
 	}
 	prev, existed := r.dynamic[d.ID]
-	r.dynamic[d.ID] = d
-	if err := r.saveLocked(); err != nil {
-		if existed {
-			r.dynamic[d.ID] = prev
-		} else {
-			delete(r.dynamic, d.ID)
-		}
-		return err
-	}
-	return nil
+	changed = !existed || !now.Before(prev.expires) ||
+		prev.Endpoint != d.Endpoint || prev.P256dh != d.P256dh || prev.Auth != d.Auth
+	r.dynamic[d.ID] = lease{Device: d, expires: now.Add(r.ttl)}
+	return changed, nil
 }
 
-// Delete removes a dynamic device. It reports whether the device existed.
+// Delete removes a dynamic device. It reports whether a live lease existed.
 func (r *Registry) Delete(id string) (bool, error) {
+	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.static[id]; ok {
 		return false, ErrStatic
 	}
-	prev, ok := r.dynamic[id]
-	if !ok {
-		return false, nil
-	}
+	l, ok := r.dynamic[id]
 	delete(r.dynamic, id)
-	if err := r.saveLocked(); err != nil {
-		r.dynamic[id] = prev
-		return false, err
-	}
-	return true, nil
+	return ok && now.Before(l.expires), nil
 }
 
 // RemoveGone handles a device whose push endpoint no longer exists. Dynamic
 // devices are deleted, but only if they still point at endpoint (the device
 // may have re-registered meanwhile). Static devices are kept. It reports
 // whether a device was removed.
-func (r *Registry) RemoveGone(id, endpoint string) (bool, error) {
+func (r *Registry) RemoveGone(id, endpoint string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, ok := r.dynamic[id]
-	if !ok || d.Endpoint != endpoint {
-		return false, nil
+	l, ok := r.dynamic[id]
+	if !ok || l.Endpoint != endpoint {
+		return false
 	}
 	delete(r.dynamic, id)
-	if err := r.saveLocked(); err != nil {
-		r.dynamic[id] = d
-		return false, err
-	}
-	return true, nil
+	return true
 }
 
-// Get returns a device by id.
+// Prune removes the dynamic devices whose lease has run out and returns
+// their ids, sorted. Expired devices are already invisible to Get, List and
+// Counts; Prune releases their memory.
+func (r *Registry) Prune() []string {
+	now := r.now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for id, l := range r.dynamic {
+		if !now.Before(l.expires) {
+			delete(r.dynamic, id)
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Get returns a device by id, unless its lease has run out.
 func (r *Registry) Get(id string) (Entry, bool) {
+	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if d, ok := r.static[id]; ok {
 		return Entry{Device: d, Static: true}, true
 	}
-	if d, ok := r.dynamic[id]; ok {
-		return Entry{Device: d}, true
+	if l, ok := r.dynamic[id]; ok && now.Before(l.expires) {
+		return Entry{Device: l.Device, Expires: l.expires}, true
 	}
 	return Entry{}, false
 }
 
-// List returns all devices, static first, each group sorted by id.
+// List returns all devices with a live lease, static first, each group
+// sorted by id.
 func (r *Registry) List() []Entry {
+	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]Entry, 0, len(r.static)+len(r.dynamic))
-	for _, d := range sortedDevices(r.static) {
+	for _, d := range sorted(r.static) {
 		out = append(out, Entry{Device: d, Static: true})
 	}
-	for _, d := range sortedDevices(r.dynamic) {
-		out = append(out, Entry{Device: d})
+	for _, l := range sorted(r.dynamic) {
+		if now.Before(l.expires) {
+			out = append(out, Entry{Device: l.Device, Expires: l.expires})
+		}
 	}
 	return out
 }
 
-// Counts returns the number of static and dynamic devices.
+// Counts returns the number of static devices and of dynamic devices with
+// a live lease.
 func (r *Registry) Counts() (static, dynamic int) {
+	now := r.now()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.static), len(r.dynamic)
+	for _, l := range r.dynamic {
+		if now.Before(l.expires) {
+			dynamic++
+		}
+	}
+	return len(r.static), dynamic
 }
 
-func sortedDevices(m map[string]Device) []Device {
-	out := make([]Device, 0, len(m))
-	for _, d := range m {
-		out = append(out, d)
+func sorted[T any](m map[string]T) []T {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sort.Strings(ids)
+	out := make([]T, 0, len(m))
+	for _, id := range ids {
+		out = append(out, m[id])
+	}
 	return out
-}
-
-func (r *Registry) saveLocked() error {
-	if r.path == "" {
-		return nil
-	}
-	data, err := json.MarshalIndent(fileFormat{Devices: sortedDevices(r.dynamic)}, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fsutil.WriteFileAtomic(r.path, append(data, '\n'), 0o600)
 }

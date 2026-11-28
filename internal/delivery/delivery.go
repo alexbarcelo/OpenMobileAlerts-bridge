@@ -262,9 +262,7 @@ func (d *Dispatcher) send(dev devices.Entry, m payload.Encoded, opts webpush.Opt
 	case webpush.Gone:
 		if dev.Static {
 			log.Warn("push endpoint gone for static device; update the configuration", "status", res.Status)
-		} else if removed, err := d.reg.RemoveGone(dev.ID, dev.Endpoint); err != nil {
-			log.Error("removing gone device failed", "err", err)
-		} else if removed {
+		} else if d.reg.RemoveGone(dev.ID, dev.Endpoint) {
 			log.Info("push endpoint gone; device removed", "status", res.Status)
 		}
 	case webpush.Transient:

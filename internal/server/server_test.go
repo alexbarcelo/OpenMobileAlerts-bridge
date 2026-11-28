@@ -11,10 +11,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,6 +94,20 @@ func (ps *pushService) failFirst(n, status int) {
 	ps.fails, ps.failSt = n, status
 }
 
+// setStatus changes the status answered from now on.
+func (ps *pushService) setStatus(status int) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.status = status
+}
+
+// reset forgets the pushes received so far.
+func (ps *pushService) reset() {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.got = nil
+}
+
 func (ps *pushService) received() []received {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -111,23 +125,29 @@ func (ps *pushService) device(id string) devices.Device {
 }
 
 type fixture struct {
-	t   *testing.T
-	srv *Server
-	h   http.Handler
-	reg *devices.Registry
-	cfg *config.Config
+	t    *testing.T
+	srv  *Server
+	h    http.Handler
+	reg  *devices.Registry
+	cfg  *config.Config
+	skew atomic.Int64 // added to the wall clock of the registry and server
 }
+
+func (f *fixture) now() time.Time { return time.Now().Add(time.Duration(f.skew.Load())) }
+
+// advance moves the fixture clock forward by d.
+func (f *fixture) advance(d time.Duration) { f.skew.Add(int64(d)) }
 
 func newFixture(t *testing.T, static ...devices.Device) *fixture {
 	t.Helper()
 	cfg := &config.Config{
-		Listen:       ":0",
-		StateDir:     t.TempDir(),
-		APIToken:     apiToken,
-		WebhookToken: webhookToken,
-		VAPIDSubject: "mailto:ops@example.org",
-		AlertTTL:     24 * time.Hour,
-		Heartbeat:    config.Heartbeat{Interval: 5 * time.Minute},
+		Listen:          ":0",
+		APIToken:        apiToken,
+		WebhookToken:    webhookToken,
+		VAPIDSubject:    "mailto:ops@example.org",
+		RegistrationTTL: 72 * time.Hour,
+		AlertTTL:        24 * time.Hour,
+		Heartbeat:       config.Heartbeat{Interval: 5 * time.Minute},
 		Watchdog: config.Watchdog{
 			Labels:      map[string]string{"alertname": "Watchdog"},
 			Interval:    6 * time.Minute,
@@ -135,7 +155,8 @@ func newFixture(t *testing.T, static ...devices.Device) *fixture {
 		},
 		Devices: static,
 	}
-	reg, err := devices.New(filepath.Join(cfg.StateDir, "devices.json"), static, nil)
+	f := &fixture{t: t, cfg: cfg}
+	reg, err := devices.New(static, cfg.RegistrationTTL, f.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,15 +164,14 @@ func newFixture(t *testing.T, static ...devices.Device) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wd, err := watchdog.Open(filepath.Join(cfg.StateDir, "watchdog.json"), cfg.Watchdog.ForgetAfter)
-	if err != nil {
-		t.Fatal(err)
-	}
+	wd := watchdog.New(cfg.Watchdog.ForgetAfter)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dopts := delivery.Options{MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond}
 	s := newServer(cfg, reg, wd, webpush.NewSender(keys, cfg.VAPIDSubject), dopts, keys.PublicKey(), log)
+	s.now = f.now
 	t.Cleanup(s.Close)
-	return &fixture{t: t, srv: s, h: s.Handler(), reg: reg, cfg: cfg}
+	f.srv, f.h, f.reg = s, s.Handler(), reg
+	return f
 }
 
 // flush waits until every queued push has been delivered or given up.
@@ -195,12 +215,22 @@ func (f *fixture) do(method, path, token, body string) *httptest.ResponseRecorde
 	return rec
 }
 
-func (f *fixture) register(d devices.Device) {
+// register registers a device of ps under id, waits for the heartbeat that
+// answers a new registration and forgets it, so tests count only the pushes
+// that follow.
+func (f *fixture) register(ps *pushService, id string) devices.Device {
 	f.t.Helper()
+	d := ps.device(id)
 	b, _ := json.Marshal(d)
 	if rec := f.do("POST", "/api/v1/devices", apiToken, string(b)); rec.Code != 200 {
 		f.t.Fatalf("register: %d %s", rec.Code, rec.Body)
 	}
+	f.flush()
+	if got := ps.received(); len(got) != 1 || got[0].Msg.Type != payload.TypeHeartbeat {
+		f.t.Fatalf("registration heartbeat: %+v", got)
+	}
+	ps.reset()
+	return d
 }
 
 const sampleWebhook = `{
@@ -289,6 +319,7 @@ func TestAuth(t *testing.T) {
 	if rec.Code != 200 {
 		t.Errorf("lower-case bearer: %d", rec.Code)
 	}
+	f.flush() // the registration heartbeat
 }
 
 func TestWebhookOptionalToken(t *testing.T) {
@@ -332,9 +363,11 @@ func TestDeviceAPI(t *testing.T) {
 	d := ps.device("0b7c7f9e-1d2a-4c3b-9e8f-123456789abc")
 	b, _ := json.Marshal(d)
 	rec := f.do("POST", "/api/v1/devices", apiToken, string(b))
-	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"id":"`+d.ID+`"}` {
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"id":"`+d.ID+`","ttl":259200}` {
 		t.Fatalf("register: %d %s", rec.Code, rec.Body)
 	}
+	f.flush()
+	ps.reset()
 	if rec := f.do("POST", "/api/v1/devices", apiToken, `{"id":"x","endpoint":"https://a/b","p256dh":"AA","auth":"AA"}`); rec.Code != 400 {
 		t.Errorf("invalid device: %d", rec.Code)
 	}
@@ -366,6 +399,85 @@ func TestDeviceAPI(t *testing.T) {
 	}
 }
 
+// A new or changed registration is answered with a heartbeat to that device
+// only; renewals with the same subscription push nothing.
+func TestRegistrationHeartbeat(t *testing.T) {
+	f := newFixture(t)
+	other, ps := newPushService(t, 201), newPushService(t, 201)
+	f.register(other, "other")
+	f.srv.watchdog.Observe([]payload.Item{{FP: "aaaaaaaaaaaaaaaa", St: payload.StatusFiring, Name: "Watchdog"}}, f.now())
+
+	d := ps.device("d")
+	post := func(d devices.Device) {
+		t.Helper()
+		b, _ := json.Marshal(d)
+		if rec := f.do("POST", "/api/v1/devices", apiToken, string(b)); rec.Code != 200 {
+			t.Fatalf("register: %d %s", rec.Code, rec.Body)
+		}
+		f.flush()
+	}
+	post(d)
+	got := ps.received()
+	if len(got) != 1 || got[0].Msg.Type != payload.TypeHeartbeat || got[0].Header.Get("Topic") != "heartbeat" {
+		t.Fatalf("new registration: %+v", got)
+	}
+	if wd := got[0].Msg.HB.WD; wd == nil || wd.St != payload.WatchdogFiring {
+		t.Fatalf("registration heartbeat lacks the Watchdog state: %+v", got[0].Msg.HB)
+	}
+
+	// Renewal, also with a new name: silent.
+	post(d)
+	d.Name = "renamed"
+	post(d)
+	if n := len(ps.received()); n != 1 {
+		t.Fatalf("renewals pushed: %d pushes", n)
+	}
+
+	// New endpoint: heartbeat to the new endpoint.
+	d.Endpoint = ps.srv.URL + "/up/rotated"
+	post(d)
+	got = ps.received()
+	if len(got) != 2 || got[1].Msg.Type != payload.TypeHeartbeat {
+		t.Fatalf("endpoint change: %+v", got)
+	}
+	if n := len(other.received()); n != 0 {
+		t.Fatalf("other device got %d pushes", n)
+	}
+}
+
+// A lease that is not renewed runs out: the device gets nothing more, is
+// pruned on the next heartbeat tick, and registering again revives it.
+func TestRegistrationLeaseExpiry(t *testing.T) {
+	f := newFixture(t)
+	ps, renewing := newPushService(t, 201), newPushService(t, 201)
+	d := f.register(ps, "d")
+	r := f.register(renewing, "r")
+
+	f.advance(f.cfg.RegistrationTTL - time.Minute)
+	b, _ := json.Marshal(r)
+	if rec := f.do("POST", "/api/v1/devices", apiToken, string(b)); rec.Code != 200 {
+		t.Fatalf("renew: %d", rec.Code)
+	}
+	f.advance(time.Minute)
+
+	f.webhook(sampleWebhook)
+	if n := len(ps.received()); n != 0 {
+		t.Fatalf("expired device got %d pushes", n)
+	}
+	if n := len(renewing.received()); n != 1 {
+		t.Fatalf("renewed device got %d pushes", n)
+	}
+	if m := f.do("GET", "/metrics", "", "").Body.String(); !strings.Contains(m, `omabridge_devices_registered{kind="dynamic"} 1`) {
+		t.Errorf("metrics count expired lease:\n%s", m)
+	}
+	f.srv.sendHeartbeat()
+	if _, d := f.reg.Counts(); d != 1 {
+		t.Fatalf("%d dynamic devices after prune", d)
+	}
+
+	f.register(ps, d.ID) // fails unless the registration heartbeat arrives
+}
+
 func TestStaticDeviceConflict(t *testing.T) {
 	ps := newPushService(t, 201)
 	d := ps.device("static")
@@ -382,8 +494,8 @@ func TestStaticDeviceConflict(t *testing.T) {
 func TestWebhookDelivery(t *testing.T) {
 	f := newFixture(t)
 	ps1, ps2 := newPushService(t, 201), newPushService(t, 201)
-	f.register(ps1.device("d1"))
-	f.register(ps2.device("d2"))
+	f.register(ps1, "d1")
+	f.register(ps2, "d2")
 
 	f.webhook(sampleWebhook)
 	for _, ps := range []*pushService{ps1, ps2} {
@@ -432,9 +544,9 @@ func TestWebhookTransientFailureRetried(t *testing.T) {
 	for _, status := range []int{429, 500, 503} {
 		f := newFixture(t)
 		ok, flaky := newPushService(t, 201), newPushService(t, 201)
+		f.register(ok, "ok")
+		f.register(flaky, "flaky")
 		flaky.failFirst(2, status)
-		f.register(ok.device("ok"))
-		f.register(flaky.device("flaky"))
 		f.webhook(sampleWebhook)
 		if n := len(ok.received()); n != 1 {
 			t.Errorf("status %d: healthy device got %d pushes", status, n)
@@ -458,12 +570,15 @@ func TestWebhookTransientFailureRetried(t *testing.T) {
 		}
 	}
 
-	// Network error: still 200; retried until the device is unregistered.
+	// Network error: still 200; the registration heartbeat is retried (the
+	// alert waits behind it) until the device is unregistered.
 	f := newFixture(t)
 	ps := newPushService(t, 201)
-	d := ps.device("down")
+	b, _ := json.Marshal(ps.device("down"))
 	ps.srv.Close()
-	f.register(d)
+	if rec := f.do("POST", "/api/v1/devices", apiToken, string(b)); rec.Code != 200 {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body)
+	}
 	if rec := f.do("POST", "/webhook", webhookToken, sampleWebhook); rec.Code != 200 {
 		t.Errorf("network error: webhook returned %d", rec.Code)
 	}
@@ -474,8 +589,9 @@ func TestWebhookTransientFailureRetried(t *testing.T) {
 	f.flush()
 	m := f.do("GET", "/metrics", "", "").Body.String()
 	for _, want := range []string{
-		`omabridge_pushes_failed_total{class="transient",status="error",type="alert"}`,
+		`omabridge_pushes_failed_total{class="transient",status="error",type="heartbeat"}`,
 		`omabridge_pushes_dropped_total{reason="unregistered",type="alert"} 1`,
+		`omabridge_pushes_dropped_total{reason="unregistered",type="heartbeat"} 1`,
 	} {
 		if !strings.Contains(m, want) {
 			t.Errorf("metrics missing %q", want)
@@ -485,8 +601,9 @@ func TestWebhookTransientFailureRetried(t *testing.T) {
 
 func TestWebhookPermanentFailure(t *testing.T) {
 	f := newFixture(t)
-	ps := newPushService(t, 400)
-	f.register(ps.device("d"))
+	ps := newPushService(t, 201)
+	f.register(ps, "d")
+	ps.setStatus(400)
 	f.webhook(sampleWebhook)
 	if n := len(ps.received()); n != 1 {
 		t.Fatalf("permanent failure retried: %d pushes", n)
@@ -498,10 +615,11 @@ func TestWebhookPermanentFailure(t *testing.T) {
 
 func TestWebhookGoneDevice(t *testing.T) {
 	for _, status := range []int{404, 410} {
-		ps := newPushService(t, status)
+		ps := newPushService(t, 201)
 		static := ps.device("static")
 		f := newFixture(t, static)
-		f.register(ps.device("dynamic"))
+		f.register(ps, "dynamic")
+		ps.setStatus(status)
 		// Two parts: delivery to a gone device stops after the first one.
 		f.webhook(manyAlerts(40))
 		if _, ok := f.reg.Get("dynamic"); ok {
@@ -513,10 +631,6 @@ func TestWebhookGoneDevice(t *testing.T) {
 		if n := len(ps.received()); n != 2 {
 			t.Errorf("status %d: %d pushes, want 1 per device", status, n)
 		}
-		reloaded, _ := devices.New(filepath.Join(f.cfg.StateDir, "devices.json"), nil, nil)
-		if _, d := reloaded.Counts(); d != 0 {
-			t.Errorf("status %d: removal not persisted", status)
-		}
 	}
 }
 
@@ -526,7 +640,7 @@ func TestWebhookBadRequestAndEmpty(t *testing.T) {
 		t.Errorf("bad JSON: %d", rec.Code)
 	}
 	ps := newPushService(t, 201)
-	f.register(ps.device("d"))
+	f.register(ps, "d")
 	f.webhook(`{"version":"4","alerts":[]}`)
 	if len(ps.received()) != 0 {
 		t.Error("push sent for empty webhook")
@@ -552,7 +666,7 @@ func waitPushes(t *testing.T, ps *pushService, n int) []received {
 func TestHeartbeatPings(t *testing.T) {
 	f := newFixture(t)
 	ps := newPushService(t, 201)
-	f.register(ps.device("d1"))
+	f.register(ps, "d1")
 	// Only the start-up ping and requested pings. (The push TTL was fixed
 	// from the 5m interval when the fixture was built.)
 	f.cfg.Heartbeat.Interval = time.Hour
@@ -615,7 +729,7 @@ func TestLabelConfigApplied(t *testing.T) {
 	f := newFixture(t)
 	f.cfg.Labels = config.Labels{Drop: []string{"job"}, Priority: []string{"instance"}}
 	ps := newPushService(t, 201)
-	f.register(ps.device("d"))
+	f.register(ps, "d")
 	f.webhook(sampleWebhook)
 	it := ps.received()[0].Msg.Items[0]
 	if _, ok := it.Lbl["job"]; ok || it.Lbl["instance"] != "db-1:9100" {

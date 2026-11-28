@@ -1,19 +1,14 @@
 package devices
 
 import (
-	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func testDevice(t *testing.T, id string) Device {
@@ -68,150 +63,216 @@ func mustDecode(t *testing.T, s string) []byte {
 	return b
 }
 
-func TestPersistence(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "devices.json")
-	static := testDevice(t, "static-1")
-	r, err := New(path, []Device{static}, nil)
+// clock is a settable fake clock.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func newRegistry(t *testing.T, static ...Device) (*Registry, *clock) {
+	t.Helper()
+	c := &clock{t: time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)}
+	r, err := New(static, time.Hour, c.now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return r, c
+}
+
+func TestRegistry(t *testing.T) {
+	static := testDevice(t, "static-1")
+	r, _ := newRegistry(t, static)
 	a, b := testDevice(t, "a"), testDevice(t, "b")
 	for _, d := range []Device{a, b} {
-		if err := r.Upsert(d); err != nil {
-			t.Fatal(err)
+		if changed, err := r.Upsert(d); err != nil || !changed {
+			t.Fatalf("upsert %s: %v %v", d.ID, changed, err)
 		}
 	}
 	// Upsert by id replaces the endpoint.
 	a2 := a
 	a2.Endpoint = "https://push.example.org/up/a-rotated"
-	if err := r.Upsert(a2); err != nil {
-		t.Fatal(err)
+	if changed, err := r.Upsert(a2); err != nil || !changed {
+		t.Fatalf("rotate endpoint: %v %v", changed, err)
 	}
-	if err := r.Upsert(static); !errors.Is(err, ErrStatic) {
+	if _, err := r.Upsert(static); !errors.Is(err, ErrStatic) {
 		t.Fatalf("upsert static: %v", err)
 	}
-	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("devices.json: %v %v", fi, err)
+	if s, d := r.Counts(); s != 1 || d != 2 {
+		t.Fatalf("counts: %d static, %d dynamic", s, d)
 	}
-
-	r2, err := New(path, []Device{static}, nil)
-	if err != nil {
-		t.Fatal(err)
+	got, ok := r.Get("a")
+	if !ok || got.Endpoint != a2.Endpoint || got.Static || got.Expires.IsZero() {
+		t.Fatalf("a = %+v", got)
 	}
-	if s, d := r2.Counts(); s != 1 || d != 2 {
-		t.Fatalf("counts after reload: %d static, %d dynamic", s, d)
+	if e, _ := r.Get("static-1"); !e.Static || !e.Expires.IsZero() {
+		t.Fatalf("static = %+v", e)
 	}
-	got, ok := r2.Get("a")
-	if !ok || got.Endpoint != a2.Endpoint || got.Static {
-		t.Fatalf("reloaded a = %+v", got)
-	}
-	list := r2.List()
+	list := r.List()
 	if len(list) != 3 || !list[0].Static || list[1].ID != "a" || list[2].ID != "b" {
 		t.Fatalf("list = %+v", list)
 	}
 
-	if removed, err := r2.Delete("b"); err != nil || !removed {
+	if removed, err := r.Delete("b"); err != nil || !removed {
 		t.Fatalf("delete: %v %v", removed, err)
 	}
-	if removed, err := r2.Delete("b"); err != nil || removed {
+	if removed, err := r.Delete("b"); err != nil || removed {
 		t.Fatalf("second delete: %v %v", removed, err)
 	}
-	if _, err := r2.Delete("static-1"); !errors.Is(err, ErrStatic) {
+	if _, err := r.Delete("static-1"); !errors.Is(err, ErrStatic) {
 		t.Fatalf("delete static: %v", err)
 	}
-	r3, _ := New(path, nil, nil)
-	if _, d := r3.Counts(); d != 1 {
-		t.Fatalf("dynamic after delete+reload = %d", d)
+	if _, d := r.Counts(); d != 1 {
+		t.Fatalf("dynamic after delete = %d", d)
 	}
+}
 
-	// No temp files left behind.
-	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 {
-		t.Fatalf("unexpected files: %v", entries)
+func TestUpsertChanged(t *testing.T) {
+	r, c := newRegistry(t)
+	d := testDevice(t, "d")
+	if changed, _ := r.Upsert(d); !changed {
+		t.Fatal("new device not reported as changed")
+	}
+	if changed, _ := r.Upsert(d); changed {
+		t.Fatal("identical renewal reported as changed")
+	}
+	renamed := d
+	renamed.Name = "renamed"
+	if changed, _ := r.Upsert(renamed); changed {
+		t.Fatal("rename reported as changed")
+	}
+	if e, _ := r.Get("d"); e.Name != "renamed" {
+		t.Fatalf("rename not stored: %+v", e)
+	}
+	for name, mut := range map[string]func(*Device){
+		"endpoint": func(x *Device) { x.Endpoint += "-new" },
+		"p256dh":   func(x *Device) { x.P256dh = testDevice(t, "k").P256dh },
+		"auth":     func(x *Device) { x.Auth = testDevice(t, "k").Auth },
+	} {
+		cur, _ := r.Get("d")
+		next := cur.Device
+		mut(&next)
+		if changed, _ := r.Upsert(next); !changed {
+			t.Errorf("%s change not reported", name)
+		}
+	}
+	// Registering again after the lease ran out is a change: the bridge
+	// had stopped delivering.
+	c.advance(time.Hour)
+	if _, ok := r.Get("d"); ok {
+		t.Fatal("expired lease still visible")
+	}
+	if list := r.List(); len(list) != 0 {
+		t.Fatalf("list after expiry: %+v", list)
+	}
+	if changed, _ := r.Upsert(renamed); !changed {
+		t.Fatal("registration after expiry not reported as changed")
+	}
+}
+
+func TestLeaseExpiryAndRenewal(t *testing.T) {
+	static := testDevice(t, "s")
+	r, c := newRegistry(t, static)
+	a, b := testDevice(t, "a"), testDevice(t, "b")
+	_, _ = r.Upsert(a)
+	c.advance(30 * time.Minute)
+	_, _ = r.Upsert(b)
+	c.advance(20 * time.Minute)
+	_, _ = r.Upsert(a) // renewal at +50m: lease until +110m
+
+	c.advance(30 * time.Minute) // +80m: b (until +90m) and a still live
+	if _, d := r.Counts(); d != 2 {
+		t.Fatalf("live leases at +80m: %d", d)
+	}
+	c.advance(10 * time.Minute) // +90m: b ran out
+	if _, ok := r.Get("b"); ok {
+		t.Fatal("b visible after its lease ran out")
+	}
+	if s, d := r.Counts(); s != 1 || d != 1 {
+		t.Fatalf("counts at +90m: %d static, %d dynamic", s, d)
+	}
+	if removed, _ := r.Delete("b"); removed {
+		t.Fatal("deleting an expired lease reported as removed")
+	}
+	_, _ = r.Upsert(b)
+	c.advance(time.Hour) // +150m: both ran out, static stays
+	if got := r.Prune(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("pruned %v", got)
+	}
+	if got := r.Prune(); len(got) != 0 {
+		t.Fatalf("second prune %v", got)
+	}
+	if list := r.List(); len(list) != 1 || !list[0].Static {
+		t.Fatalf("list after prune: %+v", list)
 	}
 }
 
 func TestRemoveGone(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "devices.json")
 	static := testDevice(t, "s")
-	r, _ := New(path, []Device{static}, nil)
+	r, _ := newRegistry(t, static)
 	d := testDevice(t, "d")
-	_ = r.Upsert(d)
+	_, _ = r.Upsert(d)
 
-	if removed, _ := r.RemoveGone("s", static.Endpoint); removed {
+	if r.RemoveGone("s", static.Endpoint) {
 		t.Fatal("static device removed")
 	}
-	if removed, _ := r.RemoveGone("d", "https://old.example.org/x"); removed {
+	if r.RemoveGone("d", "https://old.example.org/x") {
 		t.Fatal("device removed although endpoint changed")
 	}
-	if removed, _ := r.RemoveGone("d", d.Endpoint); !removed {
+	if !r.RemoveGone("d", d.Endpoint) {
 		t.Fatal("dynamic device not removed")
 	}
-	r2, _ := New(path, []Device{static}, nil)
-	if _, ok := r2.Get("d"); ok {
-		t.Fatal("gone device persisted")
+	if _, ok := r.Get("d"); ok {
+		t.Fatal("gone device still registered")
 	}
-	if _, ok := r2.Get("s"); !ok {
+	if _, ok := r.Get("s"); !ok {
 		t.Fatal("static device lost")
 	}
 }
 
 func TestConcurrentUpserts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "devices.json")
-	r, _ := New(path, nil, nil)
+	r, _ := newRegistry(t)
 	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		d := testDevice(t, fmt.Sprintf("dev-%02d", i))
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := r.Upsert(d); err != nil {
+			if _, err := r.Upsert(d); err != nil {
 				t.Error(err)
 			}
 			_ = r.List()
+			_ = r.Prune()
 		}()
 	}
 	wg.Wait()
-	r2, err := New(path, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, d := r2.Counts(); d != 32 {
-		t.Fatalf("persisted %d devices", d)
+	if _, d := r.Counts(); d != 32 {
+		t.Fatalf("registered %d devices", d)
 	}
 }
 
-func TestDuplicateStatic(t *testing.T) {
+func TestNew(t *testing.T) {
 	d := testDevice(t, "x")
-	if _, err := New("", []Device{d, d}, nil); err == nil {
+	if _, err := New([]Device{d, d}, time.Hour, nil); err == nil {
 		t.Fatal("duplicate static ids accepted")
 	}
-}
-
-func TestLoadSkipsInvalidAndShadowed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "devices.json")
-	good, static := testDevice(t, "good"), testDevice(t, "s")
-	bad := testDevice(t, "bad")
+	bad := d
 	bad.Auth = "AA"
-	data, _ := json.Marshal(fileFormat{Devices: []Device{good, bad, static, good}})
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := New([]Device{bad}, time.Hour, nil); err == nil {
+		t.Fatal("invalid static device accepted")
 	}
-	var logs bytes.Buffer
-	r, err := New(path, []Device{static}, slog.New(slog.NewTextHandler(&logs, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s, d := r.Counts(); s != 1 || d != 1 {
-		t.Fatalf("counts: %d static, %d dynamic", s, d)
-	}
-	if e, ok := r.Get("s"); !ok || !e.Static {
-		t.Fatal("static device replaced by stored one")
-	}
-	for _, want := range []string{"invalid stored device", "shadowed by a static device", "duplicate stored device"} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log missing %q:\n%s", want, logs.String())
-		}
+	if _, err := New(nil, 0, nil); err == nil {
+		t.Fatal("zero TTL accepted")
 	}
 }

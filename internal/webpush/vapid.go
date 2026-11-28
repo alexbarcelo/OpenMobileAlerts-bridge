@@ -12,21 +12,14 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
-	"os"
 	"time"
 
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/devices"
-	"github.com/alexbarcelo/openmobilealerts-bridge/internal/fsutil"
 )
 
 // VAPIDKeys is the application server's P-256 key pair (RFC 8292).
 type VAPIDKeys struct {
 	private *ecdsa.PrivateKey
-}
-
-type vapidFile struct {
-	PublicKey  string `json:"publicKey"`
-	PrivateKey string `json:"privateKey"`
 }
 
 // GenerateVAPIDKeys creates a new random key pair.
@@ -38,66 +31,35 @@ func GenerateVAPIDKeys() (*VAPIDKeys, error) {
 	return &VAPIDKeys{private: k}, nil
 }
 
-// LoadOrCreateVAPIDKeys reads the key pair from path, or generates and
-// persists a new one if the file does not exist. The second return value
-// reports whether a new key pair was created.
-func LoadOrCreateVAPIDKeys(path string) (*VAPIDKeys, bool, error) {
-	data, err := os.ReadFile(path)
-	if err == nil {
-		k, err := parseVAPIDFile(data)
-		if err != nil {
-			return nil, false, fmt.Errorf("%s: %w", path, err)
-		}
-		return k, false, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, false, err
-	}
-	k, err := GenerateVAPIDKeys()
-	if err != nil {
-		return nil, false, err
-	}
-	out, err := json.MarshalIndent(vapidFile{
-		PublicKey:  k.PublicKey(),
-		PrivateKey: base64.RawURLEncoding.EncodeToString(k.private.D.FillBytes(make([]byte, 32))),
-	}, "", "  ")
-	if err != nil {
-		return nil, false, err
-	}
-	if err := fsutil.WriteFileAtomic(path, append(out, '\n'), 0o600); err != nil {
-		return nil, false, err
-	}
-	return k, true, nil
-}
-
-func parseVAPIDFile(data []byte) (*VAPIDKeys, error) {
-	var f vapidFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, err
-	}
-	d, err := devices.DecodeBase64(f.PrivateKey)
+// ParseVAPIDPrivateKey decodes a private key as printed by PrivateKey: the
+// 32 byte P-256 scalar, base64url (padding and the standard alphabet are
+// tolerated).
+func ParseVAPIDPrivateKey(s string) (*VAPIDKeys, error) {
+	d, err := devices.DecodeBase64(s)
 	if err != nil || len(d) != 32 {
-		return nil, errors.New("privateKey must be a base64url 32 byte P-256 scalar")
+		return nil, errors.New("must be a base64url-encoded 32 byte P-256 private key")
 	}
 	curve := elliptic.P256()
 	priv := new(ecdsa.PrivateKey)
 	priv.Curve = curve
 	priv.D = new(big.Int).SetBytes(d)
 	if priv.D.Sign() == 0 || priv.D.Cmp(curve.Params().N) >= 0 {
-		return nil, errors.New("privateKey out of range")
+		return nil, errors.New("private key out of range")
 	}
 	ek, err := ecdh.P256().NewPrivateKey(d)
 	if err != nil {
-		return nil, fmt.Errorf("invalid privateKey: %w", err)
+		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
 	pub := ek.PublicKey().Bytes()
 	priv.X = new(big.Int).SetBytes(pub[1:33])
 	priv.Y = new(big.Int).SetBytes(pub[33:65])
-	k := &VAPIDKeys{private: priv}
-	if f.PublicKey != "" && f.PublicKey != k.PublicKey() {
-		return nil, errors.New("publicKey does not match privateKey")
-	}
-	return k, nil
+	return &VAPIDKeys{private: priv}, nil
+}
+
+// PrivateKey returns the 32 byte private scalar, base64url without padding.
+// It is the value of the vapid_private_key setting.
+func (k *VAPIDKeys) PrivateKey() string {
+	return base64.RawURLEncoding.EncodeToString(k.private.D.FillBytes(make([]byte, 32)))
 }
 
 // PublicKeyBytes returns the uncompressed public point (65 bytes).

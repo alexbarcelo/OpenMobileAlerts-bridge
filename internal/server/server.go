@@ -98,18 +98,28 @@ func (s *Server) requestPing() {
 	}
 }
 
-// sendHeartbeat queues one heartbeat ping for every device.
+// sendHeartbeat drops devices whose lease ran out, then queues one heartbeat
+// ping for every remaining device.
 func (s *Server) sendHeartbeat() {
+	for _, id := range s.devices.Prune() {
+		s.log.Info("device registration expired", "device", id)
+	}
 	if st, dyn := s.devices.Counts(); st+dyn == 0 {
 		return
 	}
-	now := s.now()
-	msg, err := payload.HeartbeatPing(now, s.cfg.Heartbeat.Interval, s.watchdog.Snapshot(now, s.cfg.Watchdog.Interval))
+	msg, err := s.heartbeatMessage()
 	if err != nil {
 		s.log.Error("building heartbeat failed", "err", err)
 		return
 	}
 	s.dispatcher.Enqueue([]payload.Encoded{msg})
+}
+
+// heartbeatMessage builds a heartbeat ping carrying the current Watchdog
+// state.
+func (s *Server) heartbeatMessage() (payload.Encoded, error) {
+	now := s.now()
+	return payload.HeartbeatPing(now, s.cfg.Heartbeat.Interval, s.watchdog.Snapshot(now, s.cfg.Watchdog.Interval))
 }
 
 // Close waits briefly for queued pushes to be delivered, then stops
@@ -248,11 +258,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(res.Watchdog) > 0 {
-		changed, err := s.watchdog.Observe(res.Watchdog, now)
-		if err != nil {
-			log.Error("storing watchdog state failed", "err", err)
-		}
-		if changed {
+		if s.watchdog.Observe(res.Watchdog, now) {
 			log.Info("watchdog state changed", "status", s.watchdog.Snapshot(now, s.cfg.Watchdog.Interval).St)
 			s.requestPing()
 		}
@@ -280,29 +286,43 @@ func (s *Server) handleUpsertDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.devices.Upsert(d); err != nil {
-		if errors.Is(err, devices.ErrStatic) {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-		s.log.Error("storing device failed", "device", d.ID, "err", err)
-		writeError(w, http.StatusInternalServerError, "storing device failed")
+	changed, err := s.devices.Upsert(d)
+	if errors.Is(err, devices.ErrStatic) {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	s.log.Info("device registered", "device", d.ID, "name", d.Name)
-	writeJSON(w, http.StatusOK, map[string]string{"id": d.ID})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if changed {
+		// A new or changed subscription gets a heartbeat right away, so the
+		// device knows deliveries work (again). Plain renewals stay silent.
+		s.log.Info("device registered", "device", d.ID, "name", d.Name)
+		if msg, err := s.heartbeatMessage(); err != nil {
+			s.log.Error("building heartbeat failed", "device", d.ID, "err", err)
+		} else {
+			s.dispatcher.EnqueueDevice(d.ID, msg)
+		}
+	} else {
+		s.log.Debug("device registration renewed", "device", d.ID)
+	}
+	writeJSON(w, http.StatusOK, registration{ID: d.ID, TTL: int64(s.devices.TTL() / time.Second)})
+}
+
+// registration is the response of POST /api/v1/devices.
+type registration struct {
+	ID string `json:"id"`
+	// TTL is the lease length in seconds: the device must register again
+	// before it runs out.
+	TTL int64 `json:"ttl"`
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	removed, err := s.devices.Delete(id)
 	if err != nil {
-		if errors.Is(err, devices.ErrStatic) {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-		s.log.Error("deleting device failed", "device", id, "err", err)
-		writeError(w, http.StatusInternalServerError, "deleting device failed")
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if removed {

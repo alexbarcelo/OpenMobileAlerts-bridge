@@ -1,14 +1,19 @@
 # omabridge configuration.
 # Secrets can also be supplied through the environment:
-#   OMABRIDGE_API_TOKEN, OMABRIDGE_WEBHOOK_TOKEN, OMABRIDGE_WEBHOOK_PASSWORD
+#   OMABRIDGE_VAPID_PRIVATE_KEY, OMABRIDGE_API_TOKEN,
+#   OMABRIDGE_WEBHOOK_TOKEN, OMABRIDGE_WEBHOOK_PASSWORD
+#
+# The bridge keeps no state on disk: this file (plus the environment) is all
+# it needs.
 
 # Address to listen on.
 listen: ":8787"
 
-# Directory for persistent state: vapid.json (VAPID key pair),
-# devices.json (devices registered through the API) and watchdog.json
-# (Watchdog sources seen). Must be writable.
-state_dir: /var/lib/omabridge
+# VAPID private key (required), the bridge's identity towards push
+# services. Generate it once with `omabridge genkey` and keep it in a secret
+# store; prefer OMABRIDGE_VAPID_PRIVATE_KEY over writing it here. Changing it
+# invalidates every push subscription: all devices must subscribe again.
+vapid_private_key: ""
 
 # Bearer token required by the device API (POST/DELETE /api/v1/devices...).
 # Enter the same token in the OpenMobileAlerts app.
@@ -24,6 +29,13 @@ webhook_token: ""
 
 # Contact URI sent to push services in the VAPID token (mailto: or https:).
 vapid_subject: "mailto:admin@example.org"
+
+# Lease of devices registered through the API. Devices renew it by
+# registering again (the app does so periodically and when heartbeats stop);
+# a device that does not renew in time is dropped. Registrations live in
+# memory, so after a restart devices are known again once they renew.
+# Between 1h and 30d (720h).
+registration_ttl: 72h
 
 # How long push services keep an undelivered alert message. The bridge also
 # stops retrying a message after it. Between 1m and 1w (168h).
@@ -60,7 +72,7 @@ watchdog:
   forget_after: 24h
 
 # Optional static devices, same shape as the POST /api/v1/devices body.
-# They cannot be modified or deleted through the API.
+# They need no lease, and cannot be modified or deleted through the API.
 devices: []
 #  - id: "0b7c7f9e-1d2a-4c3b-9e8f-123456789abc"
 #    name: "Pixel 8"
