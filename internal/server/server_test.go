@@ -712,7 +712,7 @@ func TestHeartbeatPings(t *testing.T) {
 // for n ≳ 20.
 func manyAlerts(n int) string {
 	wh := payload.Webhook{Version: "4", GroupKey: "g"}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		wh.Alerts = append(wh.Alerts, payload.Alert{
 			Status:      "firing",
 			Labels:      map[string]string{"alertname": "HighCPU", "instance": fmt.Sprintf("db-%03d:9100", i), "job": "node"},

@@ -122,7 +122,7 @@ func TestResolvedItems(t *testing.T) {
 
 func TestManyAlertsSplitIntoParts(t *testing.T) {
 	var alerts []Alert
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		alerts = append(alerts, alert(i, StatusFiring))
 	}
 	msgs, err := messages(&Webhook{GroupKey: "g", Alerts: alerts}, opts)
@@ -159,7 +159,7 @@ func TestManyAlertsSplitIntoParts(t *testing.T) {
 
 func TestOversizedSingleAlert(t *testing.T) {
 	a := alert(1, StatusFiring)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		a.Labels[fmt.Sprintf("label_%02d", i)] = strings.Repeat("v", 500)
 	}
 	a.Annotations["summary"] = strings.Repeat("é", 1000)
@@ -266,7 +266,7 @@ func TestWatchdogSeparation(t *testing.T) {
 
 func TestLabelOptions(t *testing.T) {
 	a := alert(1, StatusFiring)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		a.Labels[fmt.Sprintf("a%02d", i)] = "v"
 	}
 	a.Labels["namespace"] = "prod"
@@ -363,7 +363,7 @@ func TestTestMessage(t *testing.T) {
 func TestFieldTruncation(t *testing.T) {
 	a := alert(1, StatusFiring)
 	a.Annotations = map[string]string{"description": strings.Repeat("d", 300)}
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		a.Labels[fmt.Sprintf("k%02d", i)] = "v"
 	}
 	a.Labels["instance"] = strings.Repeat("i", 200)

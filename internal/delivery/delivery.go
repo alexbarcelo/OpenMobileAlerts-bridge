@@ -155,8 +155,7 @@ func (d *Dispatcher) enqueue(id string, msgs []payload.Encoded) {
 	if !running {
 		q = &queue{}
 		d.queues[id] = q
-		d.wg.Add(1)
-		go d.run(id, q)
+		d.wg.Go(func() { d.run(id, q) })
 	}
 	for _, m := range msgs {
 		j := d.newJob(m, now)
@@ -191,7 +190,6 @@ func (d *Dispatcher) newJob(m payload.Encoded, now time.Time) job {
 // run is the worker of one device queue. It exits when the queue is empty
 // or the dispatcher is closed.
 func (d *Dispatcher) run(id string, q *queue) {
-	defer d.wg.Done()
 	attempt := 0
 	for {
 		d.mu.Lock()

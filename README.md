@@ -107,7 +107,7 @@ only one of them, so do not scale beyond one replica.
 
 ### Binary
 
-Requires Go 1.24 or newer.
+Requires Go 1.26 or newer.
 
 ```sh
 go install github.com/alexbarcelo/openmobilealerts-bridge/cmd/omabridge@latest

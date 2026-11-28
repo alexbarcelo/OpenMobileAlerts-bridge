@@ -158,10 +158,7 @@ func (s *Sender) Send(ctx context.Context, dev devices.Device, payload []byte, o
 	if err != nil {
 		return Result{Class: Permanent, Err: err}
 	}
-	ttl := int64(opts.TTL / time.Second)
-	if ttl < 0 {
-		ttl = 0
-	}
+	ttl := max(int64(opts.TTL/time.Second), 0)
 	urgency := opts.Urgency
 	if urgency == "" {
 		urgency = UrgencyNormal

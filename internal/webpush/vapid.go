@@ -1,7 +1,6 @@
 package webpush
 
 import (
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/url"
 	"time"
 
@@ -20,6 +18,20 @@ import (
 // VAPIDKeys is the application server's P-256 key pair (RFC 8292).
 type VAPIDKeys struct {
 	private *ecdsa.PrivateKey
+	raw     []byte // 32 byte private scalar
+	pub     []byte // uncompressed public point, 65 bytes
+}
+
+func newVAPIDKeys(priv *ecdsa.PrivateKey) (*VAPIDKeys, error) {
+	raw, err := priv.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("encode private key: %w", err)
+	}
+	pub, err := priv.PublicKey.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("encode public key: %w", err)
+	}
+	return &VAPIDKeys{private: priv, raw: raw, pub: pub}, nil
 }
 
 // GenerateVAPIDKeys creates a new random key pair.
@@ -28,7 +40,7 @@ func GenerateVAPIDKeys() (*VAPIDKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &VAPIDKeys{private: k}, nil
+	return newVAPIDKeys(k)
 }
 
 // ParseVAPIDPrivateKey decodes a private key as printed by PrivateKey: the
@@ -39,36 +51,22 @@ func ParseVAPIDPrivateKey(s string) (*VAPIDKeys, error) {
 	if err != nil || len(d) != 32 {
 		return nil, errors.New("must be a base64url-encoded 32 byte P-256 private key")
 	}
-	curve := elliptic.P256()
-	priv := new(ecdsa.PrivateKey)
-	priv.Curve = curve
-	priv.D = new(big.Int).SetBytes(d)
-	if priv.D.Sign() == 0 || priv.D.Cmp(curve.Params().N) >= 0 {
-		return nil, errors.New("private key out of range")
-	}
-	ek, err := ecdh.P256().NewPrivateKey(d)
+	priv, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), d)
 	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
-	pub := ek.PublicKey().Bytes()
-	priv.X = new(big.Int).SetBytes(pub[1:33])
-	priv.Y = new(big.Int).SetBytes(pub[33:65])
-	return &VAPIDKeys{private: priv}, nil
+	return newVAPIDKeys(priv)
 }
 
 // PrivateKey returns the 32 byte private scalar, base64url without padding.
 // It is the value of the vapid_private_key setting.
 func (k *VAPIDKeys) PrivateKey() string {
-	return base64.RawURLEncoding.EncodeToString(k.private.D.FillBytes(make([]byte, 32)))
+	return base64.RawURLEncoding.EncodeToString(k.raw)
 }
 
 // PublicKeyBytes returns the uncompressed public point (65 bytes).
 func (k *VAPIDKeys) PublicKeyBytes() []byte {
-	b := make([]byte, 65)
-	b[0] = 4
-	k.private.X.FillBytes(b[1:33])
-	k.private.Y.FillBytes(b[33:65])
-	return b
+	return append([]byte(nil), k.pub...)
 }
 
 // PublicKey returns the uncompressed public point, base64url without padding.

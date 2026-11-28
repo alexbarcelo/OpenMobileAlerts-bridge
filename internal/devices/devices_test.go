@@ -246,15 +246,13 @@ func TestConcurrentUpserts(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 32 {
 		d := testDevice(t, fmt.Sprintf("dev-%02d", i))
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if _, err := r.Upsert(d); err != nil {
 				t.Error(err)
 			}
 			_ = r.List()
 			_ = r.Prune()
-		}()
+		})
 	}
 	wg.Wait()
 	if _, d := r.Counts(); d != 32 {

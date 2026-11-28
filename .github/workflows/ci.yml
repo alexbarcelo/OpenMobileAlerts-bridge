@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         # The minimum from go.mod, and the latest stable release.
-        go: ["1.24", "stable"]
+        go: ["1.26", "stable"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

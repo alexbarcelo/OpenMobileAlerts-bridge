@@ -91,7 +91,7 @@ func verifyVAPID(t *testing.T, header string, wantKey string) map[string]any {
 		t.Fatalf("authorization scheme: %q", header)
 	}
 	params := map[string]string{}
-	for _, p := range strings.Split(strings.TrimPrefix(header, "vapid "), ",") {
+	for p := range strings.SplitSeq(strings.TrimPrefix(header, "vapid "), ",") {
 		k, v, _ := strings.Cut(strings.TrimSpace(p), "=")
 		params[k] = v
 	}
@@ -108,13 +108,15 @@ func verifyVAPID(t *testing.T, header string, wantKey string) map[string]any {
 		t.Fatalf("JWT header %s", hdr)
 	}
 	pub, _ := base64.RawURLEncoding.DecodeString(params["k"])
-	x, y := new(big.Int).SetBytes(pub[1:33]), new(big.Int).SetBytes(pub[33:])
 	sig, _ := base64.RawURLEncoding.DecodeString(parts[2])
 	if len(sig) != 64 {
 		t.Fatalf("signature length %d", len(sig))
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	key := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), pub)
+	if err != nil {
+		t.Fatalf("public key: %v", err)
+	}
 	if !ecdsa.Verify(key, digest[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
 		t.Fatal("JWT signature does not verify")
 	}
@@ -220,7 +222,7 @@ func TestVAPIDPrivateKeyRoundTrip(t *testing.T) {
 	if k1.PublicKey() != k2.PublicKey() || k2.PrivateKey() != priv {
 		t.Fatal("key changed in the round trip")
 	}
-	padded := base64.URLEncoding.EncodeToString(k1.private.D.FillBytes(make([]byte, 32)))
+	padded := base64.URLEncoding.EncodeToString(k1.raw)
 	if k3, err := ParseVAPIDPrivateKey(" " + padded + "\n"); err != nil || k3.PublicKey() != k1.PublicKey() {
 		t.Fatalf("padded key: %v", err)
 	}

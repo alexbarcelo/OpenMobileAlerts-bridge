@@ -50,8 +50,11 @@ go run ./cmd/omabridge --config /tmp/omabridge.yml --log-level debug
 
 ## Conventions
 
-- Go 1.24 is the minimum (`go.mod`); CI also tests and builds images with
-  the latest stable Go. Standard library first. Direct dependencies are
+- Go 1.26 is the minimum (`go.mod`): the oldest release still supported
+  upstream. CI also tests and builds images with the latest stable Go. When
+  a new Go release ships, raise the minimum to the previous one and run
+  `go fix ./...` to apply the modernizers. Use current idioms (`wg.Go`,
+  `range n`, `strings.SplitSeq`, `min`/`max`, `errors.AsType`, `new(expr)`). Standard library first. Direct dependencies are
   limited to `prometheus/client_golang` and `go.yaml.in/yaml/v3` (plus
   `prometheus/common`, used only by a test as the fingerprint reference);
   justify any new one.
