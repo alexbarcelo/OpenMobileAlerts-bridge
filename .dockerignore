@@ -1,0 +1,13 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+*.md
+docs/
+examples/
+/omabridge
+/bin/
+/dist/
+/state/
+*.test
+*.out

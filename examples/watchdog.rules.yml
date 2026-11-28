@@ -1,0 +1,10 @@
+# Prometheus rule file: an always-firing alert that acts as the heartbeat of
+# the whole alerting pipeline. Load it via rule_files in prometheus.yml.
+groups:
+  - name: openmobilealerts
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: Alerting pipeline heartbeat. Always firing.

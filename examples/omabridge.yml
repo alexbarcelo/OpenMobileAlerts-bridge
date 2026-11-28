@@ -1,0 +1,69 @@
+# omabridge configuration.
+# Secrets can also be supplied through the environment:
+#   OMABRIDGE_API_TOKEN, OMABRIDGE_WEBHOOK_TOKEN, OMABRIDGE_WEBHOOK_PASSWORD
+
+# Address to listen on.
+listen: ":8787"
+
+# Directory for persistent state: vapid.json (VAPID key pair),
+# devices.json (devices registered through the API) and watchdog.json
+# (Watchdog sources seen). Must be writable.
+state_dir: /var/lib/omabridge
+
+# Bearer token required by the device API (POST/DELETE /api/v1/devices...).
+# Enter the same token in the OpenMobileAlerts app.
+api_token: "change-me"
+
+# Authentication of POST /webhook: a bearer token, or HTTP basic
+# credentials (set one, not both). With neither, /webhook is open and the
+# bridge logs a warning at start-up.
+webhook_token: ""
+# webhook_basic_auth:
+#   username: alertmanager
+#   password: "change-me"
+
+# Contact URI sent to push services in the VAPID token (mailto: or https:).
+vapid_subject: "mailto:admin@example.org"
+
+# How long push services keep an undelivered alert message. The bridge also
+# stops retrying a message after it. Between 1m and 1w (168h).
+alert_ttl: 24h
+
+# Labels sent with each alert (besides alertname and severity, which have
+# their own fields). At most 8 are sent; an oversized alert loses labels
+# from the end of the order.
+labels:
+  # Never sent.
+  drop: []            # e.g. [prometheus, endpoint, service]
+  # Sent first, in this order; the other labels follow alphabetically.
+  priority: []        # e.g. [namespace, pod, instance]
+
+# The bridge sends its own heartbeat ping to every device each interval
+# (and at start-up). The app raises "lost contact" when pings stop.
+# Between 1m and 1w.
+heartbeat:
+  interval: 15m
+
+# The always-firing Watchdog alert (Prometheus -> Alertmanager -> bridge).
+# Watchdog alerts are not forwarded as alerts; their state ("firing",
+# "resolved", or "unknown" if never seen) and age are reported in every
+# heartbeat ping, and a change triggers an immediate ping.
+watchdog:
+  # Alerts whose labels match all of these (equality) are Watchdog alerts.
+  labels: { alertname: Watchdog }
+  # Expected time between Watchdog webhooks. Alertmanager resends on the
+  # first group_interval tick after repeat_interval, so use
+  # repeat_interval + group_interval of the Watchdog route (10m + 5m).
+  interval: 15m
+  # Every Watchdog alert (fingerprint) is tracked separately, and the worst
+  # is reported. One that stops arriving is forgotten after this long.
+  forget_after: 24h
+
+# Optional static devices, same shape as the POST /api/v1/devices body.
+# They cannot be modified or deleted through the API.
+devices: []
+#  - id: "0b7c7f9e-1d2a-4c3b-9e8f-123456789abc"
+#    name: "Pixel 8"
+#    endpoint: "https://ntfy.example.org/upAbCdEf?up=1"
+#    p256dh: "BNc...base64url..."
+#    auth: "base64url-16-bytes"

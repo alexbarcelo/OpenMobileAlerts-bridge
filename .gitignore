@@ -1,0 +1,20 @@
+# Binaries
+/omabridge
+/bin/
+/dist/
+*.exe
+
+# Test and coverage output
+*.test
+*.out
+coverage.*
+
+# Local state and configs
+/state/
+/omabridge.yml
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

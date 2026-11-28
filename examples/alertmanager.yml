@@ -1,0 +1,30 @@
+# Alertmanager configuration excerpt for OpenMobileAlerts.
+# Merge the route and receiver into your existing alertmanager.yml.
+
+route:
+  receiver: openmobilealerts
+  group_by: [alertname, instance]
+  routes:
+    # Watchdog route: delivers the always-firing Watchdog alert every
+    # repeat_interval (rounded up to a group_interval tick). The bridge does
+    # not forward it; it reports its state in the bridge's heartbeat pings.
+    - matchers: ['alertname="Watchdog"']
+      receiver: openmobilealerts
+      group_wait: 0s
+      group_interval: 5m
+      repeat_interval: 10m       # bridge watchdog.interval = repeat_interval + group_interval = 15m
+
+receivers:
+  - name: openmobilealerts
+    webhook_configs:
+      - url: http://omabridge:8787/webhook
+        send_resolved: true      # required: resolved alerts clear notifications
+        max_alerts: 0            # required: never truncate; the bridge splits
+        # Omit http_config if neither webhook_token nor webhook_basic_auth is set.
+        http_config:
+          authorization:
+            credentials: <webhook_token>
+          # or, with webhook_basic_auth instead of webhook_token:
+          # basic_auth:
+          #   username: <username>
+          #   password: <password>
