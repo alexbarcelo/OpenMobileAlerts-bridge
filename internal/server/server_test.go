@@ -138,7 +138,24 @@ func (f *fixture) now() time.Time { return time.Now().Add(time.Duration(f.skew.L
 // advance moves the fixture clock forward by d.
 func (f *fixture) advance(d time.Duration) { f.skew.Add(int64(d)) }
 
+// newFixture builds a server whose Watchdog (fingerprint aaaa…, the one in
+// sampleWebhook) is already firing, so webhooks carrying it change nothing.
 func newFixture(t *testing.T, static ...devices.Device) *fixture {
+	t.Helper()
+	f := buildFixture(t, nil, static...)
+	f.srv.watchdog.Observe([]payload.Item{{FP: "aaaaaaaaaaaaaaaa", St: payload.StatusFiring, Name: "Watchdog"}}, f.now())
+	f.srv.lastWD = payload.WatchdogFiring // as if already reported
+	return f
+}
+
+// newFixtureWith builds a server that has not received any Watchdog, after
+// adjust (if not nil) changed the configuration.
+func newFixtureWith(t *testing.T, adjust func(*config.Config)) *fixture {
+	t.Helper()
+	return buildFixture(t, adjust)
+}
+
+func buildFixture(t *testing.T, adjust func(*config.Config), static ...devices.Device) *fixture {
 	t.Helper()
 	cfg := &config.Config{
 		Listen:          ":0",
@@ -147,13 +164,16 @@ func newFixture(t *testing.T, static ...devices.Device) *fixture {
 		VAPIDSubject:    "mailto:ops@example.org",
 		RegistrationTTL: 72 * time.Hour,
 		AlertTTL:        24 * time.Hour,
-		Heartbeat:       config.Heartbeat{Interval: 5 * time.Minute},
 		Watchdog: config.Watchdog{
 			Labels:      map[string]string{"alertname": "Watchdog"},
 			Interval:    6 * time.Minute,
+			Timeout:     24 * time.Minute,
 			ForgetAfter: 24 * time.Hour,
 		},
 		Devices: static,
+	}
+	if adjust != nil {
+		adjust(cfg)
 	}
 	f := &fixture{t: t, cfg: cfg}
 	reg, err := devices.New(static, cfg.RegistrationTTL, f.now)
@@ -164,7 +184,13 @@ func newFixture(t *testing.T, static ...devices.Device) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wd := watchdog.New(cfg.Watchdog.ForgetAfter)
+	wd := watchdog.New(watchdog.Options{
+		Interval:    cfg.Watchdog.Interval,
+		Timeout:     cfg.Watchdog.Timeout,
+		ForgetAfter: cfg.Watchdog.ForgetAfter,
+		Disabled:    !cfg.Watchdog.IsEnabled(),
+		Start:       f.now(),
+	})
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dopts := delivery.Options{MinBackoff: 10 * time.Millisecond, MaxBackoff: 50 * time.Millisecond}
 	s := newServer(cfg, reg, wd, webpush.NewSender(keys, cfg.VAPIDSubject), dopts, keys.PublicKey(), log)
@@ -193,15 +219,23 @@ func (f *fixture) webhook(body string) {
 	f.flush()
 }
 
-// startHeartbeats runs the heartbeat loop until the test ends.
-func (f *fixture) startHeartbeats() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		f.srv.RunHeartbeats(ctx)
-	}()
-	f.t.Cleanup(func() { cancel(); <-done })
+// tick runs one monitor tick (lease pruning, Watchdog evaluation) and waits
+// for the resulting pushes.
+func (f *fixture) tick() {
+	f.t.Helper()
+	f.srv.tick()
+	f.flush()
+}
+
+// ofType returns the pushes of message type typ.
+func ofType(got []received, typ string) []received {
+	var out []received
+	for _, r := range got {
+		if r.Msg.Type == typ {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (f *fixture) do(method, path, token, body string) *httptest.ResponseRecorder {
@@ -279,7 +313,7 @@ func TestHealthVAPIDMetrics(t *testing.T) {
 		t.Fatalf("publicKey %q", v["publicKey"])
 	}
 	rec = f.do("GET", "/metrics", "", "")
-	for _, name := range []string{"omabridge_devices_registered", "omabridge_messages_per_webhook"} {
+	for _, name := range []string{"omabridge_devices_registered", "omabridge_messages_per_webhook", `omabridge_watchdog_state{state="firing"} 1`, "omabridge_heartbeat_requests_total"} {
 		if !strings.Contains(rec.Body.String(), name) {
 			t.Errorf("metrics missing %s", name)
 		}
@@ -421,8 +455,11 @@ func TestRegistrationHeartbeat(t *testing.T) {
 	if len(got) != 1 || got[0].Msg.Type != payload.TypeHeartbeat || got[0].Header.Get("Topic") != "heartbeat" {
 		t.Fatalf("new registration: %+v", got)
 	}
-	if wd := got[0].Msg.HB.WD; wd == nil || wd.St != payload.WatchdogFiring {
-		t.Fatalf("registration heartbeat lacks the Watchdog state: %+v", got[0].Msg.HB)
+	if hb := got[0].Msg.HB; hb.Reason != payload.ReasonRegister || hb.Req != "" || hb.WD == nil || hb.WD.St != payload.WatchdogFiring || hb.WD.Timeout != 1440 {
+		t.Fatalf("registration heartbeat: %+v", got[0].Msg.HB)
+	}
+	if h := got[0].Header; h.Get("TTL") != "86400" || h.Get("Urgency") != "normal" {
+		t.Fatalf("registration heartbeat headers: %v", h)
 	}
 
 	// Renewal, also with a new name: silent.
@@ -464,13 +501,13 @@ func TestRegistrationLeaseExpiry(t *testing.T) {
 	if n := len(ps.received()); n != 0 {
 		t.Fatalf("expired device got %d pushes", n)
 	}
-	if n := len(renewing.received()); n != 1 {
-		t.Fatalf("renewed device got %d pushes", n)
+	if n := len(ofType(renewing.received(), payload.TypeAlert)); n != 1 {
+		t.Fatalf("renewed device got %d alert pushes", n)
 	}
 	if m := f.do("GET", "/metrics", "", "").Body.String(); !strings.Contains(m, `omabridge_devices_registered{kind="dynamic"} 1`) {
 		t.Errorf("metrics count expired lease:\n%s", m)
 	}
-	f.srv.sendHeartbeat()
+	f.tick()
 	if _, d := f.reg.Counts(); d != 1 {
 		t.Fatalf("%d dynamic devices after prune", d)
 	}
@@ -499,7 +536,8 @@ func TestWebhookDelivery(t *testing.T) {
 
 	f.webhook(sampleWebhook)
 	for _, ps := range []*pushService{ps1, ps2} {
-		// The Watchdog alert is not forwarded; only the alert message is pushed.
+		// The Watchdog alert is not forwarded (and its state is unchanged);
+		// only the alert message is pushed.
 		got := ps.received()
 		if len(got) != 1 {
 			t.Fatalf("got %d pushes, want 1", len(got))
@@ -515,14 +553,9 @@ func TestWebhookDelivery(t *testing.T) {
 			t.Errorf("alert item: %+v", it)
 		}
 	}
-	// The Watchdog was recorded and an immediate ping was requested.
-	if wd := f.srv.watchdog.Snapshot(time.Now(), time.Minute); wd.St != payload.WatchdogFiring || len(wd.FPs) != 1 || wd.FPs[0] != "aaaaaaaaaaaaaaaa" {
+	// The Watchdog was recorded.
+	if wd := f.srv.watchdog.Snapshot(f.now()); wd.St != payload.WatchdogFiring || len(wd.FPs) != 1 || wd.FPs[0] != "aaaaaaaaaaaaaaaa" {
 		t.Errorf("watchdog state: %+v", wd)
-	}
-	select {
-	case <-f.srv.pingNow:
-	default:
-		t.Error("no ping requested after the first Watchdog")
 	}
 	m := f.do("GET", "/metrics", "", "").Body.String()
 	for _, want := range []string{
@@ -647,64 +680,192 @@ func TestWebhookBadRequestAndEmpty(t *testing.T) {
 	}
 }
 
-// waitPushes waits until ps has received n pushes.
-func waitPushes(t *testing.T, ps *pushService, n int) []received {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got := ps.received()
-		if len(got) >= n {
-			return got
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("got %d pushes, want %d", len(got), n)
-		}
-		time.Sleep(10 * time.Millisecond)
+// The bridge pushes every change of the aggregate Watchdog state to every
+// device, and nothing while it stays the same.
+func TestWatchdogChangePushes(t *testing.T) {
+	f := newFixtureWith(t, nil)
+	ps := newPushService(t, 201)
+	f.register(ps, "d1")
+
+	// A Watchdog-only webhook pushes no alert, only the change unknown -> firing.
+	wh := strings.Replace(sampleWebhook, `"labels": {"alertname": "HighCPU"`, `"labels": {"alertname": "Watchdog", "x": "y"`, 1)
+	f.webhook(wh)
+	got := ps.received()
+	if len(got) != 1 {
+		t.Fatalf("got %d pushes, want 1", len(got))
+	}
+	hb := got[0]
+	if hb.Msg.Type != payload.TypeHeartbeat || hb.Msg.HB.Reason != payload.ReasonChange || len(hb.Msg.Items) != 0 {
+		t.Fatalf("change heartbeat: %+v", hb.Msg)
+	}
+	if wd := hb.Msg.HB.WD; wd.St != payload.WatchdogFiring || wd.Age == nil || wd.Interval != 360 || wd.Timeout != 1440 || len(wd.FPs) != 2 {
+		t.Fatalf("change wd: %+v", wd)
+	}
+	if h := hb.Header; h.Get("TTL") != "86400" || h.Get("Urgency") != "normal" || h.Get("Topic") != "heartbeat" {
+		t.Errorf("change headers: %v", h)
+	}
+
+	// Ticks while nothing changes push nothing.
+	f.advance(20 * time.Minute)
+	f.tick()
+	if n := len(ps.received()); n != 1 {
+		t.Fatalf("got %d pushes without a change", n)
+	}
+
+	// Past the timeout: silent, pushed once with high urgency.
+	f.advance(5 * time.Minute)
+	f.tick()
+	f.tick()
+	got = ps.received()
+	if len(got) != 2 {
+		t.Fatalf("got %d pushes, want 2", len(got))
+	}
+	if wd := got[1].Msg.HB.WD; got[1].Msg.HB.Reason != payload.ReasonChange || wd.St != payload.WatchdogSilent || wd.Age == nil || *wd.Age != 1500 {
+		t.Fatalf("silent heartbeat: %+v", got[1].Msg.HB)
+	}
+	if h := got[1].Header; h.Get("Urgency") != "high" || h.Get("TTL") != "86400" {
+		t.Errorf("silent headers: %v", h)
+	}
+	if m := f.do("GET", "/metrics", "", "").Body.String(); !strings.Contains(m, `omabridge_watchdog_state{state="silent"} 1`) {
+		t.Errorf("metrics:\n%s", m)
+	}
+
+	// Back: firing.
+	f.webhook(wh)
+	if got = ps.received(); len(got) != 3 || got[2].Msg.HB.WD.St != payload.WatchdogFiring {
+		t.Fatalf("recovery: %+v", got)
+	}
+
+	// Resolved: immediate, high urgency.
+	f.webhook(strings.ReplaceAll(wh, `"status": "firing"`, `"status": "resolved"`))
+	got = ps.received()
+	if len(got) != 4 || got[3].Msg.HB.WD.St != payload.WatchdogResolved || got[3].Header.Get("Urgency") != "high" {
+		t.Fatalf("resolved: %+v", got[len(got)-1])
 	}
 }
 
-func TestHeartbeatPings(t *testing.T) {
-	f := newFixture(t)
+// With no Watchdog at all since start-up, the state turns silent after the
+// timeout.
+func TestWatchdogNeverReceived(t *testing.T) {
+	f := newFixtureWith(t, nil)
 	ps := newPushService(t, 201)
-	f.register(ps, "d1")
-	// Only the start-up ping and requested pings. (The push TTL was fixed
-	// from the 5m interval when the fixture was built.)
-	f.cfg.Heartbeat.Interval = time.Hour
-	f.startHeartbeats()
+	f.register(ps, "d")
+	if wd := f.srv.watchdog.Snapshot(f.now()); wd.St != payload.WatchdogUnknown {
+		t.Fatalf("at start: %+v", wd)
+	}
+	f.advance(25 * time.Minute)
+	f.tick()
+	got := ps.received()
+	if len(got) != 1 || got[0].Msg.HB.WD.St != payload.WatchdogSilent || got[0].Msg.HB.WD.Age != nil {
+		t.Fatalf("pushes: %+v", got)
+	}
+}
 
-	// Start-up ping: Watchdog never seen.
-	hb := waitPushes(t, ps, 1)[0]
-	if hb.Msg.Type != payload.TypeHeartbeat || hb.Msg.HB == nil || hb.Msg.HB.Interval != 3600 || len(hb.Msg.Items) != 0 {
-		t.Fatalf("ping: %+v", hb.Msg)
+func TestWatchdogDisabled(t *testing.T) {
+	f := newFixtureWith(t, func(c *config.Config) { c.Watchdog.Enabled = new(false) })
+	ps := newPushService(t, 201)
+	f.register(ps, "d")
+	f.webhook(strings.ReplaceAll(sampleWebhook, `"status": "firing"`, `"status": "resolved"`))
+	f.advance(48 * time.Hour)
+	f.tick()
+	got := ps.received()
+	if len(got) != 1 || got[0].Msg.Type != payload.TypeAlert {
+		t.Fatalf("pushes with Watchdog disabled: %+v", got)
 	}
-	if wd := hb.Msg.HB.WD; wd == nil || wd.St != payload.WatchdogUnknown || wd.Age != nil || wd.Interval != 360 {
-		t.Fatalf("ping wd: %+v", hb.Msg.HB.WD)
+	// Requested heartbeats report unknown.
+	if rec := f.do("POST", "/api/v1/devices/d/heartbeat", apiToken, ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("heartbeat: %d", rec.Code)
 	}
-	if h := hb.Header; h.Get("TTL") != "300" || h.Get("Urgency") != "normal" || h.Get("Topic") != "heartbeat" {
-		t.Errorf("ping headers: %v", h)
+	f.flush()
+	if got := ps.received(); len(got) != 2 || got[1].Msg.HB.WD.St != payload.WatchdogUnknown {
+		t.Fatalf("requested heartbeat: %+v", got)
+	}
+}
+
+func TestHeartbeatRequest(t *testing.T) {
+	f := newFixture(t)
+	ps, other := newPushService(t, 201), newPushService(t, 201)
+	f.register(ps, "d")
+	f.register(other, "o")
+
+	for _, c := range []struct {
+		name, path, token, body string
+		want                    int
+	}{
+		{"no token", "/api/v1/devices/d/heartbeat", "", "", http.StatusUnauthorized},
+		{"wrong token", "/api/v1/devices/d/heartbeat", "nope", "", http.StatusUnauthorized},
+		{"unknown device", "/api/v1/devices/zz/heartbeat", apiToken, "", http.StatusNotFound},
+		{"bad JSON", "/api/v1/devices/d/heartbeat", apiToken, "{", http.StatusBadRequest},
+		{"bad req", "/api/v1/devices/d/heartbeat", apiToken, `{"req":"has space"}`, http.StatusBadRequest},
+		{"long req", "/api/v1/devices/d/heartbeat", apiToken, `{"req":"` + strings.Repeat("x", 65) + `"}`, http.StatusBadRequest},
+	} {
+		if rec := f.do("POST", c.path, c.token, c.body); rec.Code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, rec.Code, c.want)
+		}
+	}
+	f.flush()
+	if n := len(ps.received()); n != 0 {
+		t.Fatalf("rejected requests pushed %d", n)
 	}
 
-	// A Watchdog-only webhook pushes nothing itself but triggers a ping.
-	wh := strings.Replace(sampleWebhook, `"labels": {"alertname": "HighCPU"`, `"labels": {"alertname": "Watchdog", "x": "y"`, 1)
-	if rec := f.do("POST", "/webhook", webhookToken, wh); rec.Code != 200 {
-		t.Fatalf("webhook: %d %s", rec.Code, rec.Body)
+	// Empty body.
+	if rec := f.do("POST", "/api/v1/devices/d/heartbeat", apiToken, ""); rec.Code != http.StatusAccepted {
+		t.Fatalf("empty body: %d %s", rec.Code, rec.Body)
 	}
-	hb = waitPushes(t, ps, 2)[1]
-	if wd := hb.Msg.HB.WD; hb.Msg.Type != payload.TypeHeartbeat || wd.St != payload.WatchdogFiring || wd.Age == nil || len(wd.FPs) != 2 {
-		t.Fatalf("ping after Watchdog: %+v", hb.Msg.HB.WD)
+	// With a request id.
+	if rec := f.do("POST", "/api/v1/devices/d/heartbeat", apiToken, `{"req":"3f6c0e2a"}`); rec.Code != http.StatusAccepted {
+		t.Fatalf("with req: %d %s", rec.Code, rec.Body)
 	}
+	f.flush()
+	got := ps.received()
+	if len(got) < 1 || len(got) > 2 {
+		// The two requests may coalesce into the newest heartbeat.
+		t.Fatalf("got %d pushes", len(got))
+	}
+	last := got[len(got)-1]
+	if hb := last.Msg.HB; last.Msg.Type != payload.TypeHeartbeat || hb.Reason != payload.ReasonRequest || hb.Req != "3f6c0e2a" || hb.WD == nil || hb.WD.Timeout != 1440 {
+		t.Fatalf("requested heartbeat: %+v", last.Msg.HB)
+	}
+	if h := last.Header; h.Get("Urgency") != "high" || h.Get("TTL") != "86400" || h.Get("Topic") != "heartbeat" {
+		t.Errorf("requested heartbeat headers: %v", h)
+	}
+	if len(got) == 2 && (got[0].Msg.HB.Reason != payload.ReasonRequest || got[0].Msg.HB.Req != "") {
+		t.Errorf("first requested heartbeat: %+v", got[0].Msg.HB)
+	}
+	if n := len(other.received()); n != 0 {
+		t.Fatalf("other device got %d pushes", n)
+	}
+	if m := f.do("GET", "/metrics", "", "").Body.String(); !strings.Contains(m, "omabridge_heartbeat_requests_total 2") {
+		t.Errorf("heartbeat request metric missing:\n%s", m)
+	}
+}
 
-	// Watchdog resolved: immediate ping with high urgency.
-	resolved := strings.ReplaceAll(wh, `"status": "firing"`, `"status": "resolved"`)
-	if rec := f.do("POST", "/webhook", webhookToken, resolved); rec.Code != 200 {
-		t.Fatalf("webhook: %d %s", rec.Code, rec.Body)
-	}
-	hb = waitPushes(t, ps, 3)[2]
-	if hb.Msg.HB.WD.St != payload.WatchdogResolved || hb.Header.Get("Urgency") != "high" {
-		t.Fatalf("ping after resolve: %+v %v", hb.Msg.HB.WD, hb.Header)
-	}
-	if n := len(ps.received()); n != 3 {
-		t.Errorf("got %d pushes, want 3", n)
+// Health pings switch to the fail URL while the Watchdog is silent.
+func TestHealthPingsFollowWatchdog(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+	}))
+	t.Cleanup(target.Close)
+	f := newFixtureWith(t, func(c *config.Config) {
+		c.HealthChecks = []config.HealthCheck{{
+			URL: target.URL + "/uuid", FailURL: target.URL + "/uuid/fail",
+			Interval: time.Hour, Method: "GET", Timeout: 5 * time.Second,
+		}}
+	})
+	ctx := context.Background()
+	f.srv.health.Ping(ctx, 0)
+	f.advance(25 * time.Minute) // never received: silent
+	f.srv.health.Ping(ctx, 0)
+	f.webhook(sampleWebhook) // Watchdog firing again
+	f.srv.health.Ping(ctx, 0)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(paths, ",") != "/uuid,/uuid/fail,/uuid" {
+		t.Fatalf("pinged %v", paths)
 	}
 }
 
@@ -737,8 +898,8 @@ func TestLabelConfigApplied(t *testing.T) {
 	}
 }
 
-// Two Watchdog sources: one going silent is reported through age even
-// though the other keeps firing.
+// Two Watchdog sources: one going silent is reported as silent even though
+// the other keeps firing.
 func TestWatchdogPerSource(t *testing.T) {
 	f := newFixture(t)
 	t0 := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
@@ -748,8 +909,8 @@ func TestWatchdogPerSource(t *testing.T) {
 	f.webhook(two)
 	f.srv.now = func() time.Time { return t0.Add(30 * time.Minute) }
 	f.webhook(sampleWebhook) // only source "aaaa" refreshed
-	wd := f.srv.watchdog.Snapshot(t0.Add(30*time.Minute), f.cfg.Watchdog.Interval)
-	if wd.St != payload.WatchdogFiring || wd.Age == nil || *wd.Age != 1800 || len(wd.FPs) != 2 {
+	wd := f.srv.watchdog.Snapshot(t0.Add(30 * time.Minute))
+	if wd.St != payload.WatchdogSilent || wd.Age == nil || *wd.Age != 1800 || len(wd.FPs) != 2 {
 		t.Fatalf("snapshot: %+v", wd)
 	}
 }

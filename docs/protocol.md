@@ -32,8 +32,8 @@ Every message is delivered as a Web Push message (RFC 8030):
 | Encryption | RFC 8291 with the `aes128gcm` content coding (RFC 8188); single record, record size 4096. |
 | Authentication | VAPID (RFC 8292), ES256 JWT with `aud` = origin of the endpoint, `sub` = bridge `vapid_subject`, `exp` = now + 12 h. Header form: `Authorization: vapid t=<jwt>, k=<public key>`. |
 | `Content-Encoding` | `aes128gcm` |
-| `TTL` | Seconds. `alert` and `test` messages: bridge `alert_ttl` (default 86400). `heartbeat` messages: bridge `heartbeat.interval` (default 900). A retried push carries the remaining lifetime of the message (section 4.1). |
-| `Urgency` | `high` if any item in the message has `st` = `firing` and `sev` = `critical`, or if a `heartbeat` reports `hb.wd.st` = `resolved`; otherwise `normal`. |
+| `TTL` | Seconds: bridge `alert_ttl` (default 86400) for every message type. A retried push carries the remaining lifetime of the message (section 4.1). |
+| `Urgency` | `high` if any item in the message has `st` = `firing` and `sev` = `critical`, for every `heartbeat` with `hb.reason` = `request`, and for every `heartbeat` whose `hb.wd.st` is `resolved` or `silent`; otherwise `normal`. |
 | `Topic` | `heartbeat` on `heartbeat` messages, so a push service holding an undelivered heartbeat replaces it with the newer one (RFC 8030 §5.4). Not set on other messages. |
 
 The VAPID public key is published at `GET /api/v1/vapid` (section 4.2). It
@@ -69,7 +69,8 @@ The decrypted payload is a UTF-8 JSON object of **at most 3000 bytes**.
 }
 ```
 
-A heartbeat message (the bridge's own ping; it carries no items):
+A heartbeat message (it carries no items; this one answers a device's
+heartbeat request):
 
 ```json
 {
@@ -78,8 +79,9 @@ A heartbeat message (the bridge's own ping; it carries no items):
   "sent": "2026-11-27T10:00:00.000Z",
   "part": [1, 1],
   "hb": {
-    "interval": 900,
-    "wd": { "st": "firing", "age": 420, "interval": 900, "fps": ["aaaaaaaaaaaaaaaa"] }
+    "reason": "request",
+    "req": "3f6c0e2a",
+    "wd": { "st": "firing", "age": 420, "interval": 900, "timeout": 3600, "fps": ["aaaaaaaaaaaaaaaa"] }
   },
   "items": []
 }
@@ -106,19 +108,26 @@ A test message:
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
-| `interval` | yes | integer | Seconds between the bridge's heartbeat pings (bridge `heartbeat.interval`). |
-| `wd` | yes | object | State of the Watchdog alerts as seen by the bridge (see below). |
-| `wd.st` | yes | string | `resolved`: at least one Watchdog source was last received resolved (its Prometheus stopped evaluating it). Otherwise `firing`: every source was last received firing. `unknown`: the bridge tracks no Watchdog source (none received since the bridge started, or all were forgotten). Receivers SHOULD treat any other value as `unknown`. |
-| `wd.age` | no | integer | Seconds since the bridge last received the stalest source in state `st`, measured by the bridge (so it is immune to clock skew). Omitted when `st` is `unknown`. |
+| `reason` | yes | string | Why the heartbeat was sent: `request` (answer to `POST /api/v1/devices/{id}/heartbeat`, sent to that device only), `register` (the device's registration was created or its subscription changed, sent to that device only), `change` (the aggregate Watchdog state changed, sent to every device). Receivers MUST treat unknown values like `change`. |
+| `req` | no | string | Echo of the `req` of the heartbeat request (only with `reason` = `request`). Informational. |
+| `wd` | yes | object | State of the Watchdog alerts as evaluated by the bridge (see below). |
+| `wd.st` | yes | string | `firing`: every source was received within `timeout`. `resolved`: at least one source was last received resolved (its Prometheus stopped evaluating it). `silent`: at least one firing source has not been received for more than `timeout`, or no source was received at all and the bridge has been running for more than `timeout`; Alertmanager is down or not delivering to the bridge. `unknown`: Watchdog monitoring is disabled, or the bridge started less than `timeout` ago and has received no Watchdog yet. Receivers SHOULD treat any other value as `unknown`. |
+| `wd.age` | no | integer | Seconds since the bridge last received the stalest source in state `st`, measured by the bridge (so it is immune to clock skew). Omitted when no source is in that state (`unknown`, or `silent` with no source received since start-up). |
 | `wd.interval` | yes | integer | Seconds expected between Watchdog webhooks (bridge `watchdog.interval`). |
+| `wd.timeout` | yes | integer | Seconds after which an unreceived Watchdog counts as `silent` (bridge `watchdog.timeout`). Informational. |
 | `wd.fps` | no | array of strings | Fingerprints of the tracked Watchdog sources (at most 16, most recently received last). Receivers exclude them when reconciling with Alertmanager. |
 
 The bridge tracks every Watchdog alert separately by fingerprint, so with
 several Prometheus instances (each with its own Watchdog) one healthy source
-cannot hide a silent one: `wd` reports the worst source. A source that has
-not been received for bridge `watchdog.forget_after` (default 24 h) is
-forgotten. At most 16 sources are tracked; beyond that, the least recently
-received is forgotten.
+cannot hide a silent one: `wd` reports the worst source, in the order
+`resolved`, `silent`, `firing`. A source that has not been received for
+bridge `watchdog.forget_after` (default 24 h) is forgotten. At most 16
+sources are tracked; beyond that, the least recently received is forgotten.
+
+The bridge evaluates the state at least every 30 seconds and on every
+webhook, and sends a `change` heartbeat to every device whenever it differs
+from the last evaluation. Receivers use `wd.st` as is; they do not compute
+silence themselves.
 
 ### 3.3 Item fields
 
@@ -152,7 +161,7 @@ Notes:
 | `type` | Meaning | Receiver action |
 |---|---|---|
 | `alert` | Normal alerts from a webhook call. | Apply each item: `firing` shows or updates a notification, `resolved` clears it. |
-| `heartbeat` | The bridge's own ping, sent every `hb.interval` seconds, at bridge start-up, immediately when the Watchdog state changes, and to a single device right after its registration is created or its subscription changes (section 4.3.1). `items` is empty; `hb.wd` reports the Watchdog. | Any heartbeat proves the bridge → push server → device path is alive; expect the next one within `hb.interval` (lost contact after `hb.interval` × grace). Then evaluate `hb.wd`: `resolved` → Prometheus not reporting; `firing` with `age` > `wd.interval` × grace → Alertmanager (or the Alertmanager → bridge webhook) is silent; `unknown` → the bridge has not received a Watchdog since it started (Watchdog state is not kept across restarts). |
+| `heartbeat` | Sent only on demand (`hb.reason` = `request`, section 4.6), to a single device right after its registration is created or its subscription changes (`register`, section 4.3.1), and to every device when the Watchdog state changes (`change`). There are no periodic heartbeats. `items` is empty; `hb.wd` reports the Watchdog. | Any heartbeat received after a heartbeat request proves the bridge → push server → device path works. Then apply `hb.wd.st`: `firing` → OK; `silent` → Alertmanager down (or not delivering to the bridge); `resolved` → Prometheus not reporting; `unknown` → no information. Heartbeats with an older `sent` than the last applied one are ignored. |
 | `test` | Sent on demand through `POST /api/v1/devices/{id}/test`. | Show a "test received" notification. |
 
 ### 3.5 Packing rules
@@ -161,7 +170,7 @@ The bridge turns one webhook call into messages as follows:
 
 1. Watchdog alerts (by default those with `alertname="Watchdog"`, bridge
    `watchdog.labels`) are removed from the webhook. They are never sent as
-   items; the bridge records their state for its heartbeat pings. `part`
+   items; the bridge records their state for its heartbeats. `part`
    numbers run across the remaining alert messages of the call.
 2. Items are packed greedily, in webhook order, into messages whose JSON
    encoding is at most 3000 bytes.
@@ -200,6 +209,7 @@ a `WWW-Authenticate: Bearer` (or `Basic`) header.
 | `POST /api/v1/devices` | bearer `api_token` | `200` |
 | `DELETE /api/v1/devices/{id}` | bearer `api_token` | `204` |
 | `POST /api/v1/devices/{id}/test` | bearer `api_token` | `202` |
+| `POST /api/v1/devices/{id}/heartbeat` | bearer `api_token` | `202` |
 | `GET /healthz` | none | `200` |
 | `GET /metrics` | none | `200` |
 
@@ -230,7 +240,10 @@ Push results are classified per device and message:
 
 Queues are kept in memory, at most 1000 messages per device (the oldest
 pending one is dropped when full). Pending heartbeats are replaced by newer
-ones. Pushes still pending at shutdown (after a 10 s grace period) are
+ones (each carries the full current state), so a receiver waiting for the
+answer to its heartbeat request MUST accept any heartbeat received after the
+request, not only one with a matching `req`.
+Pushes still pending at shutdown (after a 10 s grace period) are
 lost; Alertmanager resends firing alerts on its `repeat_interval`.
 
 ### 4.2 `GET /api/v1/vapid`
@@ -271,7 +284,7 @@ Base64url values are accepted with or without padding.
 
 | Status | Meaning |
 |---|---|
-| `200` `{"id": "<id>", "ttl": <seconds>}` | Registered or renewed. `ttl` is the lease length (bridge `registration_ttl`, default 259200 = 72 h), counted from this request. |
+| `200` `{"id": "<id>", "ttl": <seconds>}` | Registered or renewed. `ttl` is the lease length (bridge `registration_ttl`, default 1209600 = 14 d), counted from this request. |
 | `400` | Invalid JSON or invalid field. |
 | `401` | Missing or wrong `api_token`. |
 | `409` | `id` belongs to a static device defined in the bridge configuration. |
@@ -290,18 +303,21 @@ The bridge holds registrations in memory only. A registration is a lease:
   registered are not kept for it.
 - If the request creates a registration (no live lease for `id`) or changes
   the subscription (`endpoint`, `p256dh` or `auth`), the bridge sends that
-  device a `heartbeat` right away. A renewal with the same subscription sends
-  nothing; a change of `name` alone counts as a renewal.
+  device a `heartbeat` with `reason` = `register` right away. A renewal with
+  the same subscription sends nothing; a change of `name` alone counts as a
+  renewal.
 
 Devices MUST therefore:
 
 1. register again before the lease runs out. They SHOULD renew well
    ahead of it, at least every `ttl` / 2, and also when they start;
-2. register again as soon as an expected heartbeat is overdue (`hb.interval`
-   × grace, see section 3.4). This also covers a bridge restart: the device
-   registers again and the reply heartbeat confirms delivery works. Devices
-   SHOULD keep retrying with backoff while heartbeats stay missing;
-3. register again whenever their push subscription changes.
+2. register again whenever they check the bridge (before requesting a
+   heartbeat, section 4.6), and whenever their push subscription changes;
+3. register again often while the bridge is reachable, because a bridge
+   restart ends every lease and nothing tells the device: the bridge cannot
+   push to a device it forgot. The OpenMobileAlerts app renews on its
+   background sync (about every 15 minutes), skipping renewals less than
+   10 minutes apart.
 
 Receivers that also query Alertmanager SHOULD reconcile with it after
 registering again, to catch up on alerts sent while they were not registered.
@@ -326,11 +342,39 @@ Sends a `test` message to the device asynchronously.
 | `401` | Missing or wrong `api_token`. |
 | `404` | Unknown device. |
 
-### 4.6 `GET /healthz`
+### 4.6 `POST /api/v1/devices/{id}/heartbeat`
+
+Asks the bridge to push a `heartbeat` (`reason` = `request`) to the device,
+so the device can verify that pushes reach it. The heartbeat carries the
+current Watchdog state and is pushed with `Urgency: high`.
+
+Body: optional JSON object; an empty body is allowed.
+
+```json
+{"req": "3f6c0e2a"}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `req` | no | Request identifier echoed in `hb.req`: 1–64 chars of `A-Z a-z 0-9 - _ .` |
+
+| Status | Meaning |
+|---|---|
+| `202` | Heartbeat queued. |
+| `400` | Invalid JSON or invalid `req`. |
+| `401` | Missing or wrong `api_token`. |
+| `404` | Unknown device (no live lease): register first. |
+
+A device check is therefore: `POST /api/v1/devices` (renews the lease and
+proves the bridge is up and the token valid), then this request, then wait
+for any `heartbeat` received after it (section 4.1: pending heartbeats
+coalesce).
+
+### 4.7 `GET /healthz`
 
 `200` with the text body `ok`.
 
-### 4.7 `GET /metrics`
+### 4.8 `GET /metrics`
 
 Prometheus text exposition format.
 
@@ -344,6 +388,9 @@ Prometheus text exposition format.
 | `omabridge_devices_registered` | gauge | `kind` | Registered devices, `static` or `dynamic` (live leases only). |
 | `omabridge_messages_per_webhook` | histogram | — | Messages built from one webhook call. |
 | `omabridge_watchdog_last_seen_timestamp_seconds` | gauge | `fp`, `status` | Unix time at which each tracked Watchdog source was last received, with its last status. Alert on it to watch Alertmanager from the bridge side. |
+| `omabridge_watchdog_state` | gauge | `state` | 1 for the current aggregate Watchdog state (`firing`, `silent`, `resolved`, `unknown`), 0 for the others. |
+| `omabridge_heartbeat_requests_total` | counter | — | Heartbeats requested through `POST /api/v1/devices/{id}/heartbeat`. |
+| `omabridge_health_pings_total` | counter | `target`, `kind`, `result` | Outbound health pings by target index, `kind` (`ok`: the target's URL, `fail`: its fail URL) and `result` (`ok`, `error`). |
 
 Standard Go runtime and process metrics are exported as well.
 
@@ -356,3 +403,25 @@ by ignoring unknown fields requires a new value of `v`. Additive changes
 While the project is in beta (before 1.0), the HTTP API and its rules may
 change incompatibly without a new `v`. The push message format is
 versioned by `v` from the start.
+
+## 6. Changes in 0.3
+
+Bridge 0.3 and receivers written for 0.2 do not work together; upgrade both.
+`v` stays `1`: the message shape only lost a field, and a new `v` would make
+older receivers drop every message silently instead of failing visibly.
+
+- No periodic heartbeats: `heartbeat.interval` and `hb.interval` are gone
+  (receivers MUST NOT require `hb.interval`). Devices request heartbeats
+  with the new `POST /api/v1/devices/{id}/heartbeat`.
+- New `hb.reason` (`request`, `register`, `change`) and `hb.req`.
+- The bridge evaluates Watchdog silence itself: new `wd.st` value `silent`
+  and new `wd.timeout`; receivers no longer apply a grace factor. A
+  `change` heartbeat is pushed to every device when the state changes.
+- Heartbeats use `alert_ttl` as TTL; `request` heartbeats and those
+  reporting `silent` or `resolved` use `Urgency: high`.
+- Default `registration_ttl` raised from 72 h to 14 d.
+- New metrics: `omabridge_watchdog_state`,
+  `omabridge_heartbeat_requests_total`, `omabridge_health_pings_total`.
+- Setup link (not part of the wire protocol, documented here for
+  receivers): `openmobilealerts://setup?v=1&token=<api_token>[&external=<url>][&internal=<url>]`,
+  values percent-encoded (space as `%20`). Printed as a QR code by the bridge.

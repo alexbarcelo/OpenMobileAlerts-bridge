@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/config"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/devices"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/server"
+	"github.com/alexbarcelo/openmobilealerts-bridge/internal/setup"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/watchdog"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/webpush"
 )
@@ -41,21 +43,34 @@ func run() error {
 	)
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintf(out, "Usage:\n  omabridge [flags]   run the bridge\n  omabridge genkey    print a new VAPID key pair and exit\n\nFlags:\n")
+		fmt.Fprintf(out, "Usage:\n  omabridge [flags]      run the bridge\n  omabridge genkey       print a new VAPID key pair and exit\n  omabridge qr [flags]   print the setup QR code and link for the app and exit\n\nFlags:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	cmd := flag.Arg(0)
+	if cmd != "" {
+		// Accept flags after the command too: omabridge qr --config x.
+		if err := flag.CommandLine.Parse(flag.Args()[1:]); err != nil {
+			return err
+		}
+		if flag.NArg() > 0 {
+			flag.Usage()
+			return fmt.Errorf("unexpected argument %q", flag.Arg(0))
+		}
+	}
 	if *showVersion {
 		fmt.Println(version)
 		return nil
 	}
-	switch flag.Arg(0) {
+	switch cmd {
 	case "":
 	case "genkey":
 		return genkey()
+	case "qr":
+		return printQR(*configPath)
 	default:
 		flag.Usage()
-		return fmt.Errorf("unknown command %q", flag.Arg(0))
+		return fmt.Errorf("unknown command %q", cmd)
 	}
 
 	log, err := newLogger(*logLevel, *logFormat)
@@ -76,7 +91,19 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("devices: %w", err)
 	}
-	wd := watchdog.New(cfg.Watchdog.ForgetAfter)
+	for _, msg := range cfg.Deprecations() {
+		log.Warn("deprecated configuration: " + msg)
+	}
+	wd := watchdog.New(watchdog.Options{
+		Interval:    cfg.Watchdog.Interval,
+		Timeout:     cfg.Watchdog.Timeout,
+		ForgetAfter: cfg.Watchdog.ForgetAfter,
+		Disabled:    !cfg.Watchdog.IsEnabled(),
+		Start:       time.Now(),
+	})
+	if !cfg.Watchdog.IsEnabled() {
+		log.Info("watchdog monitoring is disabled: Alertmanager outages are not reported to devices")
+	}
 	if !cfg.WebhookAuthEnabled() {
 		log.Warn("webhook authentication is disabled: anyone who can reach /webhook can notify every device; set webhook_token or webhook_basic_auth")
 	}
@@ -98,18 +125,26 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	hbDone := make(chan struct{})
+	runDone := make(chan struct{})
 	go func() {
-		defer close(hbDone)
-		srv.RunHeartbeats(ctx)
+		defer close(runDone)
+		srv.Run(ctx)
 	}()
-	defer func() { stop(); <-hbDone }()
+	defer func() { stop(); <-runDone }()
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
 	nStatic, _ := reg.Counts()
 	log.Info("omabridge listening", "version", version, "addr", ln.Addr().String(),
-		"vapidPublicKey", keys.PublicKey(), "staticDevices", nStatic, "registrationTTL", cfg.RegistrationTTL)
+		"vapidPublicKey", keys.PublicKey(), "staticDevices", nStatic, "registrationTTL", cfg.RegistrationTTL,
+		"watchdogTimeout", cfg.Watchdog.Timeout, "healthchecks", len(cfg.HealthChecks))
+	if cfg.Setup.PrintQR() {
+		// Raw stderr lines, outside slog: the QR code contains api_token
+		// (see setup.qr) and would be unreadable inside a JSON log record.
+		if err := setupQR(os.Stderr, cfg); err != nil {
+			log.Warn("printing the setup QR code failed", "err", err)
+		}
+	}
 
 	select {
 	case err := <-errCh:
@@ -122,6 +157,25 @@ func run() error {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("graceful shutdown incomplete", "err", err)
 	}
+	return nil
+}
+
+// setupQR prints the setup QR code for cfg to w.
+func setupQR(w io.Writer, cfg *config.Config) error {
+	link := setup.URI(cfg.APIToken, cfg.Setup.ExternalURL, cfg.Setup.InternalURL)
+	return setup.Print(w, link, cfg.Setup.ExternalURL != "" || cfg.Setup.InternalURL != "")
+}
+
+// printQR implements "omabridge qr": the setup QR code and the link as text.
+func printQR(configPath string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if err := setupQR(os.Stdout, cfg); err != nil {
+		return err
+	}
+	fmt.Println(setup.URI(cfg.APIToken, cfg.Setup.ExternalURL, cfg.Setup.InternalURL))
 	return nil
 }
 

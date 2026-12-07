@@ -31,11 +31,12 @@ webhook_token: ""
 vapid_subject: "mailto:admin@example.org"
 
 # Lease of devices registered through the API. Devices renew it by
-# registering again (the app does so periodically and when heartbeats stop);
-# a device that does not renew in time is dropped. Registrations live in
-# memory, so after a restart devices are known again once they renew.
+# registering again (the app does so on its periodic sync and at every
+# check); a device that does not renew in time is dropped. Registrations
+# live in memory, so after a restart devices are known again once they
+# renew. Keep it at least twice the longest check interval of the app (1w).
 # Between 1h and 30d (720h).
-registration_ttl: 72h
+registration_ttl: 336h
 
 # How long push services keep an undelivered alert message. The bridge also
 # stops retrying a message after it. Between 1m and 1w (168h).
@@ -50,26 +51,59 @@ labels:
   # Sent first, in this order; the other labels follow alphabetically.
   priority: []        # e.g. [namespace, pod, instance]
 
-# The bridge sends its own heartbeat ping to every device each interval
-# (and at start-up). The app raises "lost contact" when pings stop.
-# Between 1m and 1w.
-heartbeat:
-  interval: 15m
+# There are no periodic heartbeats (the 0.2 `heartbeat:` section is ignored):
+# the app asks for a heartbeat at its configured check interval.
 
 # The always-firing Watchdog alert (Prometheus -> Alertmanager -> bridge).
-# Watchdog alerts are not forwarded as alerts; their state ("firing",
-# "resolved", or "unknown" if never seen) and age are reported in every
-# heartbeat ping, and a change triggers an immediate ping.
+# Watchdog alerts are not forwarded as alerts. The bridge evaluates them:
+# "firing" (all good), "silent" (none received within the timeout:
+# Alertmanager is down or not delivering), "resolved" (Prometheus stopped
+# evaluating it) or "unknown". Every change is pushed to all devices, and
+# every heartbeat carries the current state.
 watchdog:
+  # Set to false if you have no Watchdog alert: otherwise the bridge reports
+  # "silent" (Alertmanager down) once the timeout has passed after start-up.
+  enabled: true
   # Alerts whose labels match all of these (equality) are Watchdog alerts.
   labels: { alertname: Watchdog }
   # Expected time between Watchdog webhooks. Alertmanager resends on the
   # first group_interval tick after repeat_interval, so use
   # repeat_interval + group_interval of the Watchdog route (10m + 5m).
   interval: 15m
+  # How long the Watchdog may stay unreceived before the bridge reports it
+  # silent and pushes "Alertmanager down" to every device. Default
+  # 4 x interval. Longer than interval, shorter than forget_after.
+  timeout: 1h
   # Every Watchdog alert (fingerprint) is tracked separately, and the worst
   # is reported. One that stops arriving is forgotten after this long.
   forget_after: 24h
+
+# Setup QR code for the OpenMobileAlerts app.
+setup:
+  # Print the setup QR code on stderr at start-up. WARNING: it contains
+  # api_token, so the token ends up in your logs; set to false to avoid
+  # that and use `omabridge qr --config <file>` on demand instead.
+  qr: true
+  # Bridge URLs put in the QR code (optional). Without any, the QR code
+  # carries only the token and the URL is typed in the app.
+  external_url: ""        # e.g. https://omabridge.example.org
+  internal_url: ""        # e.g. http://192.168.1.10:8787
+
+# Outbound health pings (healthchecks.io, Uptime Kuma push monitors, Gatus
+# external endpoints, ...), so that something outside notices when the
+# bridge stops. URLs usually contain a secret; they are never logged.
+healthchecks: []
+#  - url: https://hc-ping.com/<uuid>
+#    # Optional: pinged instead of url while the Watchdog is silent or
+#    # resolved, and right away when that starts or ends. Without it the
+#    # ping only proves the bridge runs.
+#    fail_url: https://hc-ping.com/<uuid>/fail
+#    interval: 5m          # 30s to 1d
+#    method: GET           # GET, POST (empty body) or HEAD
+#    headers: {}
+#    timeout: 10s          # 1s to 1m
+#  - url: https://kuma.example.org/api/push/<token>?status=up&msg=OK
+#    fail_url: https://kuma.example.org/api/push/<token>?status=down&msg=Watchdog
 
 # Optional static devices, same shape as the POST /api/v1/devices body.
 # They need no lease, and cannot be modified or deleted through the API.

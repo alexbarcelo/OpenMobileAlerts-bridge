@@ -91,9 +91,6 @@ func newFixture(t *testing.T, p *fakePusher, o Options, ids ...string) *fixture 
 	if o.AlertTTL == 0 {
 		o.AlertTTL = time.Hour
 	}
-	if o.HeartbeatTTL == 0 {
-		o.HeartbeatTTL = 15 * time.Minute
-	}
 	if o.MinBackoff == 0 {
 		o.MinBackoff, o.MaxBackoff = time.Millisecond, 5*time.Millisecond
 	}
@@ -246,7 +243,7 @@ func TestHeartbeatsCoalesced(t *testing.T) {
 	if got := strings.Join(bodies(calls, "d"), ","); got != "hb1,a1,hb3" {
 		t.Fatalf("sent %s, want the in-flight heartbeat, the alert and only the newest heartbeat", got)
 	}
-	if c := calls[0]; c.opts.Topic != HeartbeatTopic || c.opts.TTL != 15*time.Minute {
+	if c := calls[0]; c.opts.Topic != HeartbeatTopic || c.opts.TTL != time.Hour {
 		t.Errorf("heartbeat opts: %+v", c.opts)
 	}
 	if c := calls[1]; c.opts.Topic != "" || c.opts.TTL != time.Hour {
@@ -342,8 +339,23 @@ func TestBackoff(t *testing.T) {
 func TestUrgency(t *testing.T) {
 	crit := payload.Message{Items: []payload.Item{{St: payload.StatusFiring, Sev: "critical"}}}
 	resolvedCrit := payload.Message{Items: []payload.Item{{St: payload.StatusResolved, Sev: "critical"}}}
-	wdResolved := payload.Message{HB: &payload.Heartbeat{WD: &payload.Watchdog{St: payload.WatchdogResolved}}}
-	if Urgency(crit) != webpush.UrgencyHigh || Urgency(resolvedCrit) != webpush.UrgencyNormal || Urgency(wdResolved) != webpush.UrgencyHigh {
-		t.Fatal("urgency")
+	hb := func(reason, st string) payload.Message {
+		return payload.Message{HB: &payload.Heartbeat{Reason: reason, WD: &payload.Watchdog{St: st}}}
+	}
+	if Urgency(crit) != webpush.UrgencyHigh || Urgency(resolvedCrit) != webpush.UrgencyNormal {
+		t.Fatal("alert urgency")
+	}
+	for _, c := range []struct {
+		reason, st, want string
+	}{
+		{payload.ReasonChange, payload.WatchdogResolved, webpush.UrgencyHigh},
+		{payload.ReasonChange, payload.WatchdogSilent, webpush.UrgencyHigh},
+		{payload.ReasonChange, payload.WatchdogFiring, webpush.UrgencyNormal},
+		{payload.ReasonRegister, payload.WatchdogUnknown, webpush.UrgencyNormal},
+		{payload.ReasonRequest, payload.WatchdogFiring, webpush.UrgencyHigh},
+	} {
+		if got := Urgency(hb(c.reason, c.st)); got != c.want {
+			t.Errorf("Urgency(%s, %s) = %s, want %s", c.reason, c.st, got, c.want)
+		}
 	}
 }

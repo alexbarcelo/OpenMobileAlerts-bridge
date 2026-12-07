@@ -80,31 +80,49 @@ type Message struct {
 
 // Heartbeat carries heartbeat metadata.
 type Heartbeat struct {
-	// Interval is the number of seconds between heartbeat pings.
-	Interval int64 `json:"interval"`
+	// Reason says why the heartbeat was sent: ReasonRequest, ReasonRegister
+	// or ReasonChange.
+	Reason string `json:"reason"`
+	// Req echoes the request identifier of a ReasonRequest heartbeat.
+	Req string `json:"req,omitempty"`
 	// WD reports the state of the Watchdog alert as seen by the bridge.
 	WD *Watchdog `json:"wd,omitempty"`
 }
 
-// Watchdog states reported in heartbeat pings.
+// Heartbeat reasons.
+const (
+	// ReasonRequest answers POST /api/v1/devices/{id}/heartbeat.
+	ReasonRequest = "request"
+	// ReasonRegister answers a new registration or a changed subscription.
+	ReasonRegister = "register"
+	// ReasonChange reports a change of the aggregate Watchdog state.
+	ReasonChange = "change"
+)
+
+// Watchdog states reported in heartbeats.
 const (
 	WatchdogFiring   = StatusFiring
 	WatchdogResolved = StatusResolved
-	WatchdogUnknown  = "unknown"
+	// WatchdogSilent: no Watchdog received within the timeout.
+	WatchdogSilent  = "silent"
+	WatchdogUnknown = "unknown"
 )
 
-// MaxWatchdogFingerprints caps wd.fps so heartbeat pings stay small.
+// MaxWatchdogFingerprints caps wd.fps so heartbeats stay small.
 const MaxWatchdogFingerprints = 16
 
-// Watchdog is the Watchdog section of a heartbeat ping.
+// Watchdog is the Watchdog section of a heartbeat.
 type Watchdog struct {
-	// St is "firing", "resolved" or "unknown" (never received).
+	// St is "firing", "resolved", "silent" or "unknown".
 	St string `json:"st"`
-	// Age is the number of seconds since the bridge last received a Watchdog
-	// alert. Omitted when St is "unknown".
+	// Age is the number of seconds since the bridge last received the
+	// stalest Watchdog alert in state St. Omitted when there is none.
 	Age *int64 `json:"age,omitempty"`
 	// Interval is the number of seconds expected between Watchdog webhooks.
 	Interval int64 `json:"interval"`
+	// Timeout is the number of seconds after which a Watchdog that is not
+	// received counts as silent.
+	Timeout int64 `json:"timeout"`
 	// FPs are the fingerprints of the Watchdog alerts seen, so receivers can
 	// exclude them when reconciling with Alertmanager.
 	FPs []string `json:"fps,omitempty"`
@@ -208,9 +226,32 @@ func Build(wh *Webhook, opts Options) (Result, error) {
 	return res, nil
 }
 
-// HeartbeatPing builds a "heartbeat" message: the bridge's own ping, sent
-// every interval, carrying the Watchdog state.
-func HeartbeatPing(now time.Time, interval time.Duration, wd Watchdog) (Encoded, error) {
+// MaxReqLength is the maximum length of a heartbeat request identifier.
+const MaxReqLength = 64
+
+// ValidReq reports whether s is a valid heartbeat request identifier:
+// 1–64 chars of A-Z a-z 0-9 - _ .
+func ValidReq(s string) bool {
+	if s == "" || len(s) > MaxReqLength {
+		return false
+	}
+	for _, c := range []byte(s) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// HeartbeatMessage builds a "heartbeat" message carrying the Watchdog state.
+// reason is one of the Reason constants; req is echoed (only meaningful with
+// ReasonRequest) and must be empty or valid (see ValidReq).
+func HeartbeatMessage(now time.Time, reason, req string, wd Watchdog) (Encoded, error) {
+	if req != "" && !ValidReq(req) {
+		return Encoded{}, fmt.Errorf("invalid heartbeat request id")
+	}
 	if len(wd.FPs) > MaxWatchdogFingerprints {
 		wd.FPs = wd.FPs[:MaxWatchdogFingerprints]
 	}
@@ -219,7 +260,7 @@ func HeartbeatPing(now time.Time, interval time.Duration, wd Watchdog) (Encoded,
 		Type:  TypeHeartbeat,
 		Sent:  FormatSent(now),
 		Part:  [2]int{1, 1},
-		HB:    &Heartbeat{Interval: int64(interval / time.Second), WD: &wd},
+		HB:    &Heartbeat{Reason: reason, Req: req, WD: &wd},
 		Items: []Item{},
 	}
 	body, err := Encode(m)

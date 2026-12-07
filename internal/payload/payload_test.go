@@ -309,13 +309,13 @@ func TestLabelOptions(t *testing.T) {
 	}
 }
 
-func TestHeartbeatPing(t *testing.T) {
+func TestHeartbeatMessage(t *testing.T) {
 	age := int64(42)
 	fps := make([]string, MaxWatchdogFingerprints+5)
 	for i := range fps {
 		fps[i] = fmt.Sprintf("%016x", i)
 	}
-	e, err := HeartbeatPing(now, 5*time.Minute, Watchdog{St: WatchdogFiring, Age: &age, Interval: 360, FPs: fps})
+	e, err := HeartbeatMessage(now, ReasonRequest, "abc-1.2_x", Watchdog{St: WatchdogFiring, Age: &age, Interval: 360, Timeout: 1440, FPs: fps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,17 +328,45 @@ func TestHeartbeatPing(t *testing.T) {
 	}
 	hb := d["hb"].(map[string]any)
 	wd := hb["wd"].(map[string]any)
-	if hb["interval"].(float64) != 300 || wd["st"] != "firing" || wd["age"].(float64) != 42 || wd["interval"].(float64) != 360 {
+	if _, ok := hb["interval"]; ok || hb["reason"] != "request" || hb["req"] != "abc-1.2_x" ||
+		wd["st"] != "firing" || wd["age"].(float64) != 42 || wd["interval"].(float64) != 360 || wd["timeout"].(float64) != 1440 {
 		t.Errorf("hb: %s", e.Body)
 	}
 	if n := len(wd["fps"].([]any)); n != MaxWatchdogFingerprints {
 		t.Errorf("fps: %d, want %d", n, MaxWatchdogFingerprints)
 	}
 
-	// Unknown: no age, no fps.
-	e, _ = HeartbeatPing(now, 5*time.Minute, Watchdog{St: WatchdogUnknown, Interval: 360})
-	if strings.Contains(string(e.Body), `"age"`) || strings.Contains(string(e.Body), `"fps"`) {
-		t.Errorf("unknown ping: %s", e.Body)
+	// Unknown, change: no age, no fps, no req.
+	e, _ = HeartbeatMessage(now, ReasonChange, "", Watchdog{St: WatchdogUnknown, Interval: 360, Timeout: 1440})
+	for _, k := range []string{`"age"`, `"fps"`, `"req"`, `"hb":{"interval"`} {
+		if strings.Contains(string(e.Body), k) {
+			t.Errorf("unknown heartbeat has %s: %s", k, e.Body)
+		}
+	}
+	if !strings.Contains(string(e.Body), `"reason":"change"`) {
+		t.Errorf("reason missing: %s", e.Body)
+	}
+
+	if _, err := HeartbeatMessage(now, ReasonRequest, "bad id!", Watchdog{}); err == nil {
+		t.Error("invalid req accepted")
+	}
+}
+
+func TestValidReq(t *testing.T) {
+	for s, want := range map[string]bool{
+		"":                      false,
+		"a":                     true,
+		"3f6c0e2a":              true,
+		"A-Z_a.z-09":            true,
+		"with space":            false,
+		"slash/":                false,
+		"é":                     false,
+		strings.Repeat("x", 64): true,
+		strings.Repeat("x", 65): false,
+	} {
+		if ValidReq(s) != want {
+			t.Errorf("ValidReq(%q) = %v", s, !want)
+		}
 	}
 }
 

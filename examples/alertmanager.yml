@@ -7,7 +7,8 @@ route:
   routes:
     # Watchdog route: delivers the always-firing Watchdog alert every
     # repeat_interval (rounded up to a group_interval tick). The bridge does
-    # not forward it; it reports its state in the bridge's heartbeat pings.
+    # not forward it; when it stops arriving for watchdog.timeout (1h by
+    # default) the bridge pushes "Alertmanager down" to every device.
     - matchers: ['alertname="Watchdog"']
       receiver: openmobilealerts
       group_wait: 0s
