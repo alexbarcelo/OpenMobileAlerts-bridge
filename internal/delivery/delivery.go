@@ -41,10 +41,8 @@ type Pusher interface {
 
 // Options configure a Dispatcher.
 type Options struct {
-	// AlertTTL is the TTL of alert and test messages.
+	// AlertTTL is the TTL of every message (alerts, tests and heartbeats).
 	AlertTTL time.Duration
-	// HeartbeatTTL is the TTL of heartbeat messages.
-	HeartbeatTTL time.Duration
 	// MinBackoff and MaxBackoff bound the delay between retries.
 	MinBackoff, MaxBackoff time.Duration
 	// QueueSize is the maximum number of pending messages per device. When
@@ -181,7 +179,6 @@ func (d *Dispatcher) enqueue(id string, msgs []payload.Encoded) {
 func (d *Dispatcher) newJob(m payload.Encoded, now time.Time) job {
 	opts := webpush.Options{TTL: d.opts.AlertTTL, Urgency: Urgency(m.Message)}
 	if m.Message.Type == payload.TypeHeartbeat {
-		opts.TTL = d.opts.HeartbeatTTL
 		opts.Topic = HeartbeatTopic
 	}
 	return job{msg: m, opts: opts, expires: now.Add(opts.TTL)}
@@ -363,11 +360,17 @@ func (d *Dispatcher) Close(grace time.Duration) {
 	d.wg.Wait() // exiting workers drop what is left
 }
 
-// Urgency is "high" when any item is firing with severity critical, or when
-// a heartbeat reports a resolved Watchdog; otherwise "normal".
+// Urgency is "high" when any item is firing with severity critical, for
+// requested heartbeats (so Doze does not delay the device's check), and for
+// heartbeats reporting a resolved or silent Watchdog; otherwise "normal".
 func Urgency(m payload.Message) string {
-	if m.HB != nil && m.HB.WD != nil && m.HB.WD.St == payload.WatchdogResolved {
-		return webpush.UrgencyHigh
+	if hb := m.HB; hb != nil {
+		if hb.Reason == payload.ReasonRequest {
+			return webpush.UrgencyHigh
+		}
+		if hb.WD != nil && (hb.WD.St == payload.WatchdogResolved || hb.WD.St == payload.WatchdogSilent) {
+			return webpush.UrgencyHigh
+		}
 	}
 	for _, it := range m.Items {
 		if it.Firing() && it.Sev == "critical" {

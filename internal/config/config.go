@@ -18,20 +18,34 @@ import (
 
 // Defaults.
 const (
-	DefaultListen            = ":8787"
-	DefaultAlertTTL          = 24 * time.Hour
-	DefaultHeartbeatInterval = 15 * time.Minute
+	DefaultListen   = ":8787"
+	DefaultAlertTTL = 24 * time.Hour
 	// DefaultWatchdogInterval matches Alertmanager's effective resend period
 	// for the recommended Watchdog route (repeat_interval 10m, group_interval
 	// 5m): a resend happens on the first group_interval tick after
 	// repeat_interval has elapsed.
 	DefaultWatchdogInterval = 15 * time.Minute
+	// DefaultWatchdogTimeoutFactor: watchdog.timeout defaults to this many
+	// watchdog.interval.
+	DefaultWatchdogTimeoutFactor = 4
 	// DefaultWatchdogForgetAfter is how long a Watchdog source that stopped
 	// arriving keeps affecting the reported state.
 	DefaultWatchdogForgetAfter = 24 * time.Hour
 	// DefaultRegistrationTTL is the lease length of devices registered
-	// through the API.
-	DefaultRegistrationTTL = 72 * time.Hour
+	// through the API: twice the longest check interval of the app (1w).
+	DefaultRegistrationTTL = 14 * 24 * time.Hour
+	// DefaultHealthInterval and DefaultHealthTimeout apply to each
+	// healthchecks target.
+	DefaultHealthInterval = 5 * time.Minute
+	DefaultHealthTimeout  = 10 * time.Second
+)
+
+// Bounds for healthchecks targets.
+const (
+	MinHealthInterval = 30 * time.Second
+	MaxHealthInterval = 24 * time.Hour
+	MinHealthTimeout  = time.Second
+	MaxHealthTimeout  = time.Minute
 )
 
 // Bounds for registration_ttl.
@@ -40,7 +54,7 @@ const (
 	MaxRegistrationTTL = 30 * 24 * time.Hour
 )
 
-// Bounds for alert_ttl, heartbeat.interval and watchdog.interval.
+// Bounds for alert_ttl, watchdog.interval and watchdog.timeout.
 const (
 	MinInterval = time.Minute
 	MaxInterval = 7 * 24 * time.Hour
@@ -67,6 +81,8 @@ type Config struct {
 	Labels           Labels           `yaml:"labels"`
 	Heartbeat        Heartbeat        `yaml:"heartbeat"`
 	Watchdog         Watchdog         `yaml:"watchdog"`
+	Setup            Setup            `yaml:"setup"`
+	HealthChecks     []HealthCheck    `yaml:"healthchecks"`
 	Devices          []devices.Device `yaml:"devices"`
 }
 
@@ -94,27 +110,82 @@ type Labels struct {
 	Priority []string `yaml:"priority"`
 }
 
-// Heartbeat configures the bridge's own heartbeat pings to devices.
+// Heartbeat is the removed 0.2 heartbeat section. It is still accepted so
+// that older configuration files load, and ignored (see Deprecations).
 type Heartbeat struct {
-	// Interval is the time between heartbeat pings. It is also the TTL of
-	// heartbeat pushes.
+	// Interval was the time between periodic heartbeat pings, which no
+	// longer exist: devices request heartbeats themselves.
 	Interval time.Duration `yaml:"interval"`
+}
+
+// Setup configures the setup QR code that the app scans.
+type Setup struct {
+	// QR prints the setup QR code (which contains api_token) on stderr at
+	// start-up. Nil means true.
+	QR *bool `yaml:"qr"`
+	// ExternalURL and InternalURL are the bridge base URLs put in the QR
+	// code; both optional.
+	ExternalURL string `yaml:"external_url"`
+	InternalURL string `yaml:"internal_url"`
+}
+
+// PrintQR reports whether the setup QR is printed at start-up.
+func (s Setup) PrintQR() bool { return s.QR == nil || *s.QR }
+
+// HealthCheck is one outbound health ping target (healthchecks.io, Uptime
+// Kuma push monitors, Gatus external endpoints, ...).
+type HealthCheck struct {
+	// URL is pinged every Interval while all is well (or always, without
+	// FailURL). It usually contains a secret: never log it.
+	URL string `yaml:"url"`
+	// FailURL, if set, is pinged instead of URL while the Watchdog state is
+	// silent or resolved.
+	FailURL string `yaml:"fail_url"`
+	// Interval between pings.
+	Interval time.Duration `yaml:"interval"`
+	// Method is GET, POST or HEAD.
+	Method string `yaml:"method"`
+	// Headers are added to every ping.
+	Headers map[string]string `yaml:"headers"`
+	// Timeout of one ping.
+	Timeout time.Duration `yaml:"timeout"`
 }
 
 // Watchdog selects the always-firing Watchdog alert and says how often
 // Alertmanager delivers it. Watchdog alerts are not forwarded; their state is
-// reported inside heartbeat pings.
+// reported in heartbeats and evaluated by the bridge.
 type Watchdog struct {
+	// Enabled turns Watchdog monitoring on (nil means true). When off, the
+	// state is always "unknown" and never pushed as a change.
+	Enabled *bool `yaml:"enabled"`
 	// Labels must all match (equality) for an alert to be a Watchdog alert.
 	Labels map[string]string `yaml:"labels"`
 	// Interval is the expected time between Watchdog webhooks: the
 	// repeat_interval of the Watchdog route rounded up to the next
 	// group_interval tick (repeat_interval + group_interval is safe).
 	Interval time.Duration `yaml:"interval"`
+	// Timeout is how long the Watchdog may stay unreceived before the bridge
+	// reports it silent (Alertmanager down or not delivering) and pushes
+	// that to every device. Also applies after start-up when no Watchdog has
+	// arrived yet.
+	Timeout time.Duration `yaml:"timeout"`
 	// ForgetAfter is how long a Watchdog alert (by fingerprint) that stopped
 	// arriving is still tracked. Until then it keeps the reported state
 	// resolved, or its growing age keeps the pipeline reported as silent.
 	ForgetAfter time.Duration `yaml:"forget_after"`
+}
+
+// IsEnabled reports whether Watchdog monitoring is on.
+func (w Watchdog) IsEnabled() bool { return w.Enabled == nil || *w.Enabled }
+
+// Deprecations lists the deprecated settings present in the configuration,
+// as messages to log at start-up.
+func (c *Config) Deprecations() []string {
+	var out []string
+	if c.Heartbeat.Interval != 0 {
+		out = append(out, "heartbeat.interval is ignored since 0.3.0: the bridge no longer sends periodic heartbeats (devices request them); remove it")
+	}
+	return out
 }
 
 // Load reads the file at path, applies defaults and environment overrides
@@ -180,11 +251,24 @@ func (c *Config) applyDefaults() {
 	if c.RegistrationTTL == 0 {
 		c.RegistrationTTL = DefaultRegistrationTTL
 	}
-	if c.Heartbeat.Interval == 0 {
-		c.Heartbeat.Interval = DefaultHeartbeatInterval
-	}
 	if c.Watchdog.Interval == 0 {
 		c.Watchdog.Interval = DefaultWatchdogInterval
+	}
+	if c.Watchdog.Timeout == 0 {
+		c.Watchdog.Timeout = DefaultWatchdogTimeoutFactor * c.Watchdog.Interval
+	}
+	for i := range c.HealthChecks {
+		h := &c.HealthChecks[i]
+		if h.Interval == 0 {
+			h.Interval = DefaultHealthInterval
+		}
+		if h.Timeout == 0 {
+			h.Timeout = DefaultHealthTimeout
+		}
+		h.Method = strings.ToUpper(strings.TrimSpace(h.Method))
+		if h.Method == "" {
+			h.Method = "GET"
+		}
 	}
 	if c.Watchdog.ForgetAfter == 0 {
 		c.Watchdog.ForgetAfter = DefaultWatchdogForgetAfter
@@ -225,15 +309,51 @@ func (c *Config) Validate() error {
 		d    time.Duration
 	}{
 		{"alert_ttl", c.AlertTTL},
-		{"heartbeat.interval", c.Heartbeat.Interval},
 		{"watchdog.interval", c.Watchdog.Interval},
+		{"watchdog.timeout", c.Watchdog.Timeout},
 	} {
 		if f.d < MinInterval || f.d > MaxInterval {
 			errs = append(errs, fmt.Errorf("%s must be between 1m and 1w (168h), got %v", f.name, f.d))
 		}
 	}
-	if c.Watchdog.ForgetAfter <= c.Watchdog.Interval {
-		errs = append(errs, errors.New("watchdog.forget_after must be longer than watchdog.interval"))
+	if c.Watchdog.Timeout <= c.Watchdog.Interval {
+		errs = append(errs, errors.New("watchdog.timeout must be longer than watchdog.interval"))
+	}
+	if c.Watchdog.ForgetAfter <= c.Watchdog.Timeout {
+		errs = append(errs, errors.New("watchdog.forget_after must be longer than watchdog.timeout"))
+	}
+	for _, f := range []struct{ name, url string }{
+		{"setup.external_url", c.Setup.ExternalURL},
+		{"setup.internal_url", c.Setup.InternalURL},
+	} {
+		if f.url != "" && !validHTTPURL(f.url) {
+			errs = append(errs, fmt.Errorf("%s must be an absolute http:// or https:// URL", f.name))
+		}
+	}
+	for i, h := range c.HealthChecks {
+		// URLs carry secrets: errors name the target by index only.
+		if !validHTTPURL(h.URL) {
+			errs = append(errs, fmt.Errorf("healthchecks[%d].url must be an absolute http:// or https:// URL", i))
+		}
+		if h.FailURL != "" && !validHTTPURL(h.FailURL) {
+			errs = append(errs, fmt.Errorf("healthchecks[%d].fail_url must be an absolute http:// or https:// URL", i))
+		}
+		if h.Interval < MinHealthInterval || h.Interval > MaxHealthInterval {
+			errs = append(errs, fmt.Errorf("healthchecks[%d].interval must be between 30s and 1d (24h), got %v", i, h.Interval))
+		}
+		if h.Timeout < MinHealthTimeout || h.Timeout > MaxHealthTimeout {
+			errs = append(errs, fmt.Errorf("healthchecks[%d].timeout must be between 1s and 1m, got %v", i, h.Timeout))
+		}
+		switch h.Method {
+		case "GET", "POST", "HEAD":
+		default:
+			errs = append(errs, fmt.Errorf("healthchecks[%d].method must be GET, POST or HEAD", i))
+		}
+		for k := range h.Headers {
+			if strings.TrimSpace(k) == "" || strings.ContainsAny(k, " :\r\n") {
+				errs = append(errs, fmt.Errorf("healthchecks[%d].headers contains an invalid header name", i))
+			}
+		}
 	}
 	for k := range c.Watchdog.Labels {
 		if strings.TrimSpace(k) == "" {
@@ -268,6 +388,15 @@ func (c *Config) Validate() error {
 		seen[d.ID] = true
 	}
 	return errors.Join(errs...)
+}
+
+// validHTTPURL accepts absolute http:// and https:// URLs with a host.
+func validHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // validSubject accepts mailto:<address> and https://<host>[...] URIs.

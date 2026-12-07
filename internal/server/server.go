@@ -8,10 +8,12 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -19,32 +21,41 @@ import (
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/config"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/delivery"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/devices"
+	"github.com/alexbarcelo/openmobilealerts-bridge/internal/health"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/payload"
 	"github.com/alexbarcelo/openmobilealerts-bridge/internal/watchdog"
 )
 
 // Request body limits.
 const (
-	maxWebhookBody = 32 << 20
-	maxDeviceBody  = 64 << 10
+	maxWebhookBody   = 32 << 20
+	maxDeviceBody    = 64 << 10
+	maxHeartbeatBody = 1 << 10
 )
+
+// monitorTick is the period of the monitor loop: lease pruning and
+// Watchdog evaluation.
+const monitorTick = 30 * time.Second
 
 // drainTimeout bounds how long Close waits for queued pushes.
 const drainTimeout = 10 * time.Second
 
-// Server serves the bridge HTTP API and sends the heartbeat pings.
+// Server serves the bridge HTTP API, watches the Watchdog state and pushes
+// its changes, and sends the outbound health pings.
 type Server struct {
 	cfg         *config.Config
 	devices     *devices.Registry
 	watchdog    *watchdog.Tracker
 	dispatcher  *delivery.Dispatcher
+	health      *health.Pinger
 	vapidPublic string
 	log         *slog.Logger
 	metrics     *metrics
 	now         func() time.Time
 
-	// pingNow asks the heartbeat loop for an immediate ping.
-	pingNow chan struct{}
+	// mu guards lastWD, the aggregate Watchdog state last reported.
+	mu     sync.Mutex
+	lastWD string
 }
 
 // New creates a Server delivering through pusher. Close releases it.
@@ -55,59 +66,88 @@ func New(cfg *config.Config, reg *devices.Registry, wd *watchdog.Tracker, pusher
 // newServer is New with delivery tuning (backoff, queue size) for tests;
 // TTLs and metrics come from cfg and the server.
 func newServer(cfg *config.Config, reg *devices.Registry, wd *watchdog.Tracker, pusher delivery.Pusher, dopts delivery.Options, vapidPublicKey string, log *slog.Logger) *Server {
-	m := newMetrics(reg, wd)
-	dopts.AlertTTL = cfg.AlertTTL
-	dopts.HeartbeatTTL = cfg.Heartbeat.Interval
-	dopts.Registerer = m.registry
-	return &Server{
+	s := &Server{
 		cfg:         cfg,
 		devices:     reg,
 		watchdog:    wd,
-		dispatcher:  delivery.New(reg, pusher, dopts, log),
 		vapidPublic: vapidPublicKey,
 		log:         log,
-		metrics:     m,
 		now:         time.Now,
-		pingNow:     make(chan struct{}, 1),
 	}
+	s.metrics = newMetrics(reg, wd, func() time.Time { return s.now() })
+	dopts.AlertTTL = cfg.AlertTTL
+	dopts.Registerer = s.metrics.registry
+	s.dispatcher = delivery.New(reg, pusher, dopts, log)
+	s.health = health.New(cfg.HealthChecks, s.watchdogFailing, s.metrics.registry, log)
+	s.lastWD = wd.Status(time.Now())
+	return s
 }
 
-// RunHeartbeats sends a heartbeat ping right away, then one every
-// heartbeat.interval, plus an immediate one whenever the Watchdog state
-// changes. It returns when ctx is done.
-func (s *Server) RunHeartbeats(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.Heartbeat.Interval)
+// Run is the bridge's background work until ctx is done: every 30 s it
+// drops expired leases and evaluates the Watchdog state (pushing a change
+// to every device), and it sends the health pings. The bridge sends no
+// periodic heartbeats: devices request them.
+func (s *Server) Run(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.health.Run(ctx)
+	}()
+	defer func() { <-done }()
+
+	ticker := time.NewTicker(monitorTick)
 	defer ticker.Stop()
 	for {
-		s.sendHeartbeat()
+		s.tick()
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		case <-s.pingNow:
-			ticker.Reset(s.cfg.Heartbeat.Interval)
 		}
 	}
 }
 
-// requestPing asks for an immediate heartbeat ping without blocking.
-func (s *Server) requestPing() {
-	select {
-	case s.pingNow <- struct{}{}:
-	default:
-	}
-}
-
-// sendHeartbeat drops devices whose lease ran out, then queues one heartbeat
-// ping for every remaining device.
-func (s *Server) sendHeartbeat() {
+// tick drops devices whose lease ran out and evaluates the Watchdog state.
+func (s *Server) tick() {
 	for _, id := range s.devices.Prune() {
 		s.log.Info("device registration expired", "device", id)
 	}
+	s.checkWatchdog()
+}
+
+// watchdogFailing reports whether the Watchdog state is bad, for the
+// health pings.
+func (s *Server) watchdogFailing() bool {
+	st := s.watchdog.Status(s.now())
+	return st == payload.WatchdogSilent || st == payload.WatchdogResolved
+}
+
+// checkWatchdog evaluates the aggregate Watchdog state; when it changed
+// since the last evaluation, it pushes a "change" heartbeat to every device
+// and triggers the health pings.
+func (s *Server) checkWatchdog() {
+	if !s.watchdog.Enabled() {
+		return
+	}
+	now := s.now()
+	wd := s.watchdog.Snapshot(now)
+	s.mu.Lock()
+	prev := s.lastWD
+	s.lastWD = wd.St
+	s.mu.Unlock()
+	if wd.St == prev {
+		return
+	}
+	lvl := slog.LevelInfo
+	if wd.St == payload.WatchdogSilent || wd.St == payload.WatchdogResolved {
+		lvl = slog.LevelWarn
+	}
+	s.log.Log(context.Background(), lvl, "watchdog state changed", "from", prev, "to", wd.St)
+	s.health.Trigger()
 	if st, dyn := s.devices.Counts(); st+dyn == 0 {
 		return
 	}
-	msg, err := s.heartbeatMessage()
+	msg, err := payload.HeartbeatMessage(now, payload.ReasonChange, "", wd)
 	if err != nil {
 		s.log.Error("building heartbeat failed", "err", err)
 		return
@@ -115,15 +155,14 @@ func (s *Server) sendHeartbeat() {
 	s.dispatcher.Enqueue([]payload.Encoded{msg})
 }
 
-// heartbeatMessage builds a heartbeat ping carrying the current Watchdog
-// state.
-func (s *Server) heartbeatMessage() (payload.Encoded, error) {
+// heartbeatMessage builds a heartbeat carrying the current Watchdog state.
+func (s *Server) heartbeatMessage(reason, req string) (payload.Encoded, error) {
 	now := s.now()
-	return payload.HeartbeatPing(now, s.cfg.Heartbeat.Interval, s.watchdog.Snapshot(now, s.cfg.Watchdog.Interval))
+	return payload.HeartbeatMessage(now, reason, req, s.watchdog.Snapshot(now))
 }
 
 // Close waits briefly for queued pushes to be delivered, then stops
-// delivery. Call it after the HTTP server and RunHeartbeats have stopped.
+// delivery. Call it after the HTTP server and Run have stopped.
 func (s *Server) Close() {
 	s.dispatcher.Close(drainTimeout)
 }
@@ -136,6 +175,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/v1/devices", s.requireAPIToken(http.HandlerFunc(s.handleUpsertDevice)))
 	mux.Handle("DELETE /api/v1/devices/{id}", s.requireAPIToken(http.HandlerFunc(s.handleDeleteDevice)))
 	mux.Handle("POST /api/v1/devices/{id}/test", s.requireAPIToken(http.HandlerFunc(s.handleTestDevice)))
+	mux.Handle("POST /api/v1/devices/{id}/heartbeat", s.requireAPIToken(http.HandlerFunc(s.handleHeartbeatDevice)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))
@@ -258,10 +298,8 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(res.Watchdog) > 0 {
-		if s.watchdog.Observe(res.Watchdog, now) {
-			log.Info("watchdog state changed", "status", s.watchdog.Snapshot(now, s.cfg.Watchdog.Interval).St)
-			s.requestPing()
-		}
+		s.watchdog.Observe(res.Watchdog, now)
+		s.checkWatchdog()
 	}
 	s.metrics.messagesPerWebhook.Observe(float64(len(res.Messages)))
 	s.dispatcher.Enqueue(res.Messages)
@@ -299,7 +337,7 @@ func (s *Server) handleUpsertDevice(w http.ResponseWriter, r *http.Request) {
 		// A new or changed subscription gets a heartbeat right away, so the
 		// device knows deliveries work (again). Plain renewals stay silent.
 		s.log.Info("device registered", "device", d.ID, "name", d.Name)
-		if msg, err := s.heartbeatMessage(); err != nil {
+		if msg, err := s.heartbeatMessage(payload.ReasonRegister, ""); err != nil {
 			s.log.Error("building heartbeat failed", "device", d.ID, "err", err)
 		} else {
 			s.dispatcher.EnqueueDevice(d.ID, msg)
@@ -343,6 +381,41 @@ func (s *Server) handleTestDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "building test message failed")
 		return
 	}
+	s.dispatcher.EnqueueDevice(id, msg)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// heartbeatRequest is the optional body of POST /api/v1/devices/{id}/heartbeat.
+type heartbeatRequest struct {
+	Req string `json:"req"`
+}
+
+// handleHeartbeatDevice queues a "request" heartbeat for one device, so the
+// device can check that pushes reach it.
+func (s *Server) handleHeartbeatDevice(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body heartbeatRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHeartbeatBody))
+	if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	if body.Req != "" && !payload.ValidReq(body.Req) {
+		writeError(w, http.StatusBadRequest, "req must be 1-64 characters of A-Z a-z 0-9 - _ .")
+		return
+	}
+	if _, ok := s.devices.Get(id); !ok {
+		writeError(w, http.StatusNotFound, "unknown device")
+		return
+	}
+	msg, err := s.heartbeatMessage(payload.ReasonRequest, body.Req)
+	if err != nil {
+		s.log.Error("building heartbeat failed", "device", id, "err", err)
+		writeError(w, http.StatusInternalServerError, "building heartbeat failed")
+		return
+	}
+	s.metrics.heartbeatRequests.Inc()
+	s.log.Debug("heartbeat requested", "device", id)
 	s.dispatcher.EnqueueDevice(id, msg)
 	w.WriteHeader(http.StatusAccepted)
 }

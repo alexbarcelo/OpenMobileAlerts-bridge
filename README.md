@@ -20,8 +20,13 @@ Prometheus ──▶ Alertmanager ──webhook──▶ omabridge ──Web Pus
 - Large notifications are split into several pushes; no alert is dropped to fit.
 - Each phone has its own delivery queue with retries, so one unreachable push
   server never delays or duplicates notifications to the others.
-- Heartbeat pings from the bridge, carrying the state of the Watchdog alert, let the phone
-  detect a broken pipeline and tell which part broke.
+- The bridge watches the always-firing Watchdog alert and pushes "Alertmanager
+  down" / "Prometheus not reporting" to every phone when it stops or resolves.
+  Phones check the bridge and their push delivery themselves at their own
+  interval (1h to 1w); there is no periodic push traffic.
+- Outbound health pings (healthchecks.io, Uptime Kuma, Gatus, ...) let an
+  external service notice when the bridge itself, or the Watchdog, fails.
+- A setup QR code in the log (or from `omabridge qr`) configures the app.
 - Stateless: no volume, no database. The only long-lived secret, the VAPID
   key, comes from the configuration; phones keep their registration alive by
   renewing it.
@@ -126,16 +131,29 @@ curl http://localhost:8787/api/v1/vapid     # {"publicKey":"B..."}
 
 ### Connect the app
 
-In OpenMobileAlerts, add a server profile with the bridge URL and the
+At start-up the bridge prints a setup QR code on stderr. Scan it in
+OpenMobileAlerts (profile editor, "Scan setup QR"). It always contains the
+`api_token`, plus the bridge URL if `setup.external_url` (and/or
+`setup.internal_url`) is configured; otherwise type the URL in the app. The
+QR is drawn for a dark terminal (light blocks); the app also reads it
+inverted. `omabridge qr --config <file>` prints it, and the
+`openmobilealerts://setup?...` link as text, on demand.
+
+**The QR code contains `api_token`, so the token ends up in your logs.** If
+logs are shipped somewhere less trusted than the token, set
+`setup.qr: false` and use `omabridge qr` instead.
+
+Alternatively, add a server profile by hand with the bridge URL and the
 `api_token`. The app fetches the VAPID key, subscribes with your UnifiedPush
 distributor and registers itself with the bridge, which answers with a
-heartbeat ping. The app renews its registration periodically. Use the app's
-"send test" action to verify delivery.
+heartbeat. Use the app's "send test" action to verify delivery.
 
 ## Command line
 
 `omabridge [flags]` runs the bridge. `omabridge genkey` prints a new VAPID
 key pair (the `vapid_private_key` line and the public key) and exits.
+`omabridge qr [flags]` loads the configuration, prints the setup QR code and
+the setup link, and exits. Flags may come before or after the command.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -160,14 +178,19 @@ See [examples/omabridge.yml](examples/omabridge.yml) for an annotated file.
 | `webhook_token` | empty | Bearer token required on `/webhook`. Env: `OMABRIDGE_WEBHOOK_TOKEN`. |
 | `webhook_basic_auth.username`, `.password` | empty | HTTP basic credentials required on `/webhook`, as an alternative to `webhook_token` (set one, not both). Env for the password: `OMABRIDGE_WEBHOOK_PASSWORD`. |
 | `vapid_subject` | *(required)* | Contact URI given to push services: `mailto:address` or `https://host/...`. |
-| `registration_ttl` | `72h` | Lease of devices registered through the API. A device that does not register again within it is dropped. 1h–30d. |
+| `registration_ttl` | `336h` | Lease of devices registered through the API. A device that does not register again within it is dropped. Keep it at least twice the app's longest check interval (1w). 1h–30d. |
 | `alert_ttl` | `24h` | How long push services keep undelivered alert messages; the bridge also stops retrying a message after it. 1m–1w. |
 | `labels.drop` | `[]` | Labels never forwarded (e.g. `prometheus`, `endpoint`). |
 | `labels.priority` | `[]` | Labels forwarded first, in this order; the others follow alphabetically. At most 8 labels are sent, and an oversized alert loses labels from the end of this order. |
-| `heartbeat.interval` | `15m` | Time between the bridge's heartbeat pings to devices. Also the TTL of heartbeat pushes. 1m–1w. |
-| `watchdog.labels` | `{alertname: Watchdog}` | Alerts matching all these labels are Watchdog alerts. They are not forwarded; their state goes into the heartbeat pings. |
+| `heartbeat.interval` | — | **Removed in 0.3.0** (no periodic heartbeats). Still accepted and ignored, with a warning. |
+| `watchdog.enabled` | `true` | Watchdog monitoring. Set to `false` if you have no Watchdog alert, or the bridge reports Alertmanager down once `watchdog.timeout` has passed after start-up. |
+| `watchdog.labels` | `{alertname: Watchdog}` | Alerts matching all these labels are Watchdog alerts. They are not forwarded; their state goes into heartbeats. |
 | `watchdog.interval` | `15m` | Expected time between Watchdog webhooks: the Watchdog route's `repeat_interval` + `group_interval` (Alertmanager resends on the first `group_interval` tick after `repeat_interval`). 1m–1w. |
-| `watchdog.forget_after` | `24h` | How long a Watchdog source that stopped arriving is still tracked (and keeps the pipeline reported as broken). Must exceed `watchdog.interval`. |
+| `watchdog.timeout` | 4 × `watchdog.interval` (`1h`) | How long the Watchdog may stay unreceived before it counts as silent ("Alertmanager down", pushed to every device). Longer than `watchdog.interval`. 1m–1w. |
+| `watchdog.forget_after` | `24h` | How long a Watchdog source that stopped arriving is still tracked (and keeps the pipeline reported as broken). Must exceed `watchdog.timeout`. |
+| `setup.qr` | `true` | Print the setup QR code (which contains `api_token`) on stderr at start-up. |
+| `setup.external_url`, `setup.internal_url` | empty | Bridge base URLs put in the setup QR code. Optional. |
+| `healthchecks[]` | `[]` | Outbound health ping targets, see [Health pings](#health-pings). |
 | `devices` | `[]` | Static devices (`id`, `name`, `endpoint`, `p256dh`, `auth`). They need no lease and cannot be changed or deleted through the API. |
 
 Environment variables take precedence over the file. Durations use Go syntax
@@ -185,13 +208,16 @@ all it needs:
 - **Devices** registered through the API are leases held in memory, valid
   for `registration_ttl` and renewed whenever the device registers again.
   A device whose push endpoint answers `404` or `410` is dropped. After a
-  restart the bridge knows no dynamic devices; each phone notices the missing
-  heartbeat pings, registers again and gets a ping right away. Alerts sent
-  while a phone was unregistered are not queued for it: firing alerts come
-  back with Alertmanager's `repeat_interval`, and the app reconciles with
-  Alertmanager if its profile has access to it.
+  restart the bridge knows no dynamic devices until each phone registers
+  again: the app does so on its background sync (about every 15 minutes)
+  whenever it can reach the bridge, and at every check otherwise. Alerts
+  sent while a phone was unregistered are not queued for it: firing alerts
+  come back with Alertmanager's `repeat_interval`, and the app reconciles
+  with Alertmanager if its profile has access to it. Use [health
+  pings](#health-pings) to notice restarts and outages from outside.
 - **Watchdog state** is kept in memory. After a restart it is `unknown`
-  until the next Watchdog notification, at most one `watchdog.interval`.
+  until the next Watchdog notification; if none arrives within
+  `watchdog.timeout`, it becomes `silent`.
 
 ## Alertmanager setup
 
@@ -235,7 +261,7 @@ exponential backoff until the message's TTL passes, without touching other
 devices. Watch `omabridge_pushes_failed_total` and
 `omabridge_pushes_dropped_total` to find failing devices.
 
-## Prometheus setup (heartbeat)
+## Prometheus setup (Watchdog)
 
 Load [examples/watchdog.rules.yml](examples/watchdog.rules.yml) in Prometheus:
 
@@ -250,47 +276,78 @@ groups:
           summary: Alerting pipeline heartbeat. Always firing.
 ```
 
-### How the heartbeat works
+### How the Watchdog and heartbeats work
 
-The bridge sends its own `heartbeat` push to every device every
-`heartbeat.interval`, at start-up, and immediately whenever the Watchdog
-state changes. A device also gets one right after a new or changed
-registration. Each ping carries the Watchdog state (`firing`, `resolved` or
-`unknown`), how long ago the bridge last received it, and
-`watchdog.interval`. Pending heartbeats replace each other at the push
-server, so a phone coming back online gets the latest one, not a backlog.
+The bridge sends no periodic pushes. It sends a `heartbeat` push only:
 
-With several Prometheus servers (each with its own Watchdog alert), the
-bridge tracks each one by fingerprint and reports the worst: one resolved
-Watchdog makes the state `resolved`, and the age is that of the source heard
-from least recently, so one healthy Prometheus cannot hide a silent one.
+- to one device, when that device asks for it
+  (`POST /api/v1/devices/{id}/heartbeat`). The app does this at its check
+  interval (1h to 1w, per profile): it registers again (proving the bridge is
+  up and the token valid), requests a heartbeat and expects it within a few
+  minutes (proving push delivery works);
+- to one device, right after a new or changed registration;
+- to every device, when the Watchdog state changes.
 
 The `Watchdog` alert is always firing, so Alertmanager re-sends it about every
 `repeat_interval`. The bridge recognises it by `watchdog.labels`, does not
-forward it as an alert, and records it instead.
+forward it as an alert, and evaluates it every 30 seconds and on every
+webhook:
 
-The app uses this to tell failures apart:
+| State | Meaning | App shows |
+|---|---|---|
+| `firing` | Received within `watchdog.timeout`. | OK |
+| `silent` | Not received for `watchdog.timeout` (also when none arrived since the bridge started). Alertmanager is down, or no longer delivers to the bridge (receiver or route misconfigured). | "Alertmanager down" |
+| `resolved` | Prometheus stopped evaluating rules; Alertmanager sent the Watchdog as resolved. | "Prometheus not reporting" |
+| `unknown` | Monitoring disabled, or the bridge started less than `watchdog.timeout` ago. | — |
 
-- **No pings** for a few `heartbeat.interval`s: "lost contact": the bridge,
-  the push server, the distributor or the phone's connectivity is down.
-- **Pings arrive, but the Watchdog is older than a few `watchdog.interval`s**:
-  Alertmanager is down, or it no longer delivers to the bridge (receiver or
-  route misconfigured).
-- **Pings arrive with the Watchdog resolved**: Prometheus stopped evaluating
-  rules. The bridge pings immediately, so the app alarms right away.
+Every change is pushed at once (high urgency for `silent` and `resolved`,
+kept by the push server for `alert_ttl`), and every heartbeat carries the
+current state. With several Prometheus servers (each with its own Watchdog
+alert), the bridge tracks each one by fingerprint and reports the worst, so
+one healthy Prometheus cannot hide a silent one.
 
 Set `watchdog.interval` to the Watchdog route's `repeat_interval` +
-`group_interval`, or the app will consider Alertmanager silent too early.
-With the defaults (pings every 15m, Watchdog every 15m, app grace factor 4)
-the phone alarms about an hour after something breaks, except for
-"Prometheus not reporting", which is immediate. Shorter intervals detect
-failures sooner at the cost of more pushes; keep them in proportion.
+`group_interval`. With the defaults (Watchdog every 15m, timeout 1h) the
+phones hear about an Alertmanager outage about an hour after it starts;
+"Prometheus not reporting" is immediate.
+
+What the bridge cannot report by itself: its own outage, and outages while
+it has just restarted and phones have not registered again yet. Health pings
+cover those.
+
+## Health pings
+
+The bridge can ping one or more external monitors on a schedule, so they
+alarm when the pings stop (bridge down, host down, network down):
+
+```yaml
+healthchecks:
+  - url: https://hc-ping.com/<uuid>
+    fail_url: https://hc-ping.com/<uuid>/fail
+    interval: 5m
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | *(required)* | Pinged every `interval`. |
+| `fail_url` | empty | If set, pinged instead of `url` while the Watchdog is `silent` or `resolved`, and right away when that starts or ends; the monitor then also alarms on Alertmanager/Prometheus problems. Without it, pings only prove the bridge is running. |
+| `interval` | `5m` | 30s–1d. |
+| `method` | `GET` | `GET`, `POST` (empty body) or `HEAD`. |
+| `headers` | `{}` | Extra request headers. |
+| `timeout` | `10s` | 1s–1m. |
+
+Every target is pinged once at start-up. Any `2xx` is success; redirects are
+not followed. Failures are logged by target index (never the URL, which
+usually holds a secret) and counted in `omabridge_health_pings_total`.
+Examples: healthchecks.io (`<uuid>` and `<uuid>/fail`), Uptime Kuma push
+monitors (`...?status=up&msg=OK` and `...?status=down&msg=Watchdog`).
 
 ## Monitoring
 
 `GET /metrics` exposes Prometheus metrics (webhooks received, pushes sent,
-failed and dropped, queue length, registered devices, Watchdog sources); the full list
-is in [docs/protocol.md](docs/protocol.md#47-get-metrics). `GET /healthz`
+failed and dropped, queue length, registered devices, Watchdog sources and
+state, heartbeat requests, health pings); the full list
+is in [docs/protocol.md](docs/protocol.md#48-get-metrics). `GET /healthz`
 returns `200 ok`.
 
 ## Security notes
@@ -304,6 +361,9 @@ returns `200 ok`.
 - Push contents are encrypted end to end; push servers only see ciphertext.
 - `/healthz`, `/metrics` and `/api/v1/vapid` are unauthenticated. The VAPID
   public key is not secret.
+- The setup QR code printed at start-up contains `api_token` (see
+  `setup.qr`). The bridge logs no other secret: tokens, push keys, decrypted
+  payloads and health ping URLs are never logged.
 
 ## License
 
